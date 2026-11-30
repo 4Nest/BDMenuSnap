@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+*.pdb
+*.exe
+
+# Local runtime bundles & caches (VLC / JRE8 / BD-J persistent storage)
+/runtime/
+
+# User configuration, screenshots & logs
+/config.json
+/Shots/
+*.log
+/vlc-help.txt
+
+# Compiled Java patch outputs & upstream JAR backups
+/patches/bdj_mouse/out/
+/patches/bdj_mouse/backup/
+*.class
+*.jar
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
