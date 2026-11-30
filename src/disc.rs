@@ -1,5 +1,6 @@
 //! 蓝光（HDMV / BD-J / UHD）、DVD（VIDEO_TS）、ISO 镜像与单视频文件识别、
 //! 多盘合集递归发现与 BDMV 技术元数据解析。
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::config::{normalize_path, strip_win_verbatim_str};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
@@ -1442,9 +1443,9 @@ mod tests {
 
     #[test]
     fn semantic_name_uses_parent_for_bdrom() {
-        let anchor = Path::new(r"D:\BluRay\[BDMV] Atelier Ryza [Vol.1-6]");
-        let root = Path::new(r"D:\BluRay\[BDMV] Atelier Ryza [Vol.1-6]\Atelier Ryza Vol. 1\BDROM");
-        let (full, short) = build_semantic_disc_name(root, Some(anchor));
+        let anchor = PathBuf::from("BluRay").join("[BDMV] Atelier Ryza [Vol.1-6]");
+        let root = anchor.join("Atelier Ryza Vol. 1").join("BDROM");
+        let (full, short) = build_semantic_disc_name(&root, Some(&anchor));
         assert_eq!(short, "Atelier Ryza Vol. 1");
         assert!(full.contains("Atelier Ryza Vol. 1"));
     }

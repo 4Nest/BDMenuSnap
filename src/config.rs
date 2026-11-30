@@ -1,4 +1,5 @@
 //! 应用配置持久化、路径规范化与最近打开历史管理。
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};

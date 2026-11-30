@@ -2,6 +2,7 @@
 //! - 所有 FFI 调用脱离 UI 线程，确保界面 60fps 零卡顿
 //! - 禁用 `--drop-late-frames` / `--skip-frames` 并可调缓冲/解码管线，根治蓝光菜单切页丢帧与按钮先出现
 //! - 支持区域码（A/B/C）、菜单语言、引擎热重载、完整状态机与后台历史截图扫描
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::config::{normalize_path, HdrOutputMode, HwDecodeMode};
 use crate::hdr_tonemap::{tonemap_rgba8_inplace, HdrSignalKind, HdrToneMapParams};
