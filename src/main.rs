@@ -11,6 +11,7 @@ mod headless_host;
 #[cfg(all(windows, feature = "gui"))]
 mod icons;
 mod image_host;
+mod png_opt;
 #[cfg(all(windows, feature = "gui"))]
 mod popup_menu;
 #[cfg(all(windows, feature = "gui"))]

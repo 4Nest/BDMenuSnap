@@ -1,6 +1,6 @@
 //! 跨平台截图一键上传图床引擎（桌面端与 WebUI 共用）：
-//! - 原生支持 Pixhost（免 API Key 开箱即用）、ImgBB、PTPImg、Chevereto (v3/v4)、
-//!   Lsky Pro 兰空图床及自定义通用 HTTP Multipart 图床；
+//! - 原生支持 Pixhost（免 API Key）、Slow.pics（免 API Key，自动关闭 Optimize images 保留无损 PNG）、
+//!   PicX (`picx.cx`)、ImgBB、Chevereto (v3/v4)、Lsky Pro 兰空图床及自定义 HTTP Multipart 图床；
 //! - 基于 `ureq` + `rustls`（零 OpenSSL 系统库依赖），支持配置代理或自动继承系统 `HTTPS_PROXY`/`HTTP_PROXY`；
 //! - 支持一键格式化输出 BBCode 缩略图跳转、BBCode 原图、原图直链、Markdown。
 
@@ -8,8 +8,9 @@ use crate::config::{AppConfig, ImageHostProvider, ImageLinkFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 供上传调用的轻量配置快照（脱离 `AppConfig` 便于跨线程传递）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +65,16 @@ impl UploadedImage {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.direct_url);
+        // Slow.pics 返回的是无损画廊页面 (/c/<key>)，不能套进 [img] 否则裂图
+        if self.provider == ImageHostProvider::SlowPics {
+            return match fmt {
+                ImageLinkFormat::DirectUrl => link.to_string(),
+                ImageLinkFormat::Bbcode | ImageLinkFormat::BbcodeThumb => {
+                    format!("[url={link}]{link}[/url]")
+                }
+                ImageLinkFormat::Markdown => format!("[Slow.pics]({link})"),
+            };
+        }
         match fmt {
             ImageLinkFormat::DirectUrl => self.direct_url.clone(),
             ImageLinkFormat::Bbcode => format!("[img]{}[/img]", self.direct_url),
@@ -312,23 +323,20 @@ fn parse_provider_response(
                 .map(ToString::to_string);
             Ok((direct, viewer, thumb))
         }
-        ImageHostProvider::Ptpimg => {
-            let item = val
-                .as_array()
-                .and_then(|a| a.first())
-                .ok_or_else(|| format!("PTPImg 响应格式异常: {trimmed}"))?;
-            let code = item
-                .get("code")
+        ImageHostProvider::SlowPics => {
+            let key = val
+                .get("key")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("PTPImg 响应缺少 code: {trimmed}"))?;
-            let ext = item.get("ext").and_then(|v| v.as_str()).unwrap_or("png");
-            Ok((format!("https://ptpimg.me/{code}.{ext}"), None, None))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("Slow.pics 响应缺少 collection key: {trimmed}"))?;
+            let url = format!("https://slow.pics/c/{key}");
+            Ok((url.clone(), Some(url), None))
         }
-        ImageHostProvider::Chevereto => {
+        ImageHostProvider::Picx | ImageHostProvider::Chevereto => {
             let direct = extract_json_path(&val, "image.url")
                 .or_else(|| extract_json_path(&val, "image.display_url"))
                 .or_else(|| extract_json_path(&val, "data.url"))
-                .ok_or_else(|| format!("Chevereto 响应缺少 image.url: {trimmed}"))?
+                .ok_or_else(|| format!("Chevereto / PicX 响应缺少 image.url: {trimmed}"))?
                 .to_string();
             let viewer = extract_json_path(&val, "image.url_viewer").map(ToString::to_string);
             let thumb = extract_json_path(&val, "image.medium.url")
@@ -360,6 +368,14 @@ fn parse_provider_response(
 
 /// 将指定本地截图文件上传到已配置的图床。
 pub fn upload_image_file(path: &Path, cfg: &ImageHostConfig) -> Result<UploadedImage, String> {
+    if cfg.provider == ImageHostProvider::SlowPics {
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("BDMenuSnap");
+        return upload_slowpics_collection(&[path.to_path_buf()], title, cfg);
+    }
     if !path.is_file() {
         return Err("截图文件不存在或已被移除".to_string());
     }
@@ -375,6 +391,7 @@ pub fn upload_image_file(path: &Path, cfg: &ImageHostConfig) -> Result<UploadedI
     let agent = build_agent(&cfg.proxy)?;
 
     let raw = match cfg.provider {
+        ImageHostProvider::SlowPics => unreachable!(),
         ImageHostProvider::Pixhost => send_multipart(
             &agent,
             "https://api.pixhost.to/images",
@@ -385,6 +402,21 @@ pub fn upload_image_file(path: &Path, cfg: &ImageHostConfig) -> Result<UploadedI
             mime,
             &bytes,
         )?,
+        ImageHostProvider::Picx => {
+            if cfg.api_key.is_empty() {
+                return Err("请先在「设置 → 图床上传」中填写 PicX (picx.cx) API Key".to_string());
+            }
+            send_multipart(
+                &agent,
+                "https://picx.cx/api/1/upload",
+                &[("Accept", "application/json"), ("X-API-Key", &cfg.api_key)],
+                &[("key", &cfg.api_key), ("format", "json")],
+                "source",
+                filename,
+                mime,
+                &bytes,
+            )?
+        }
         ImageHostProvider::Imgbb => {
             if cfg.api_key.is_empty() {
                 return Err("请先在「设置 → 图床上传」中填写 ImgBB API Key".to_string());
@@ -399,24 +431,6 @@ pub fn upload_image_file(path: &Path, cfg: &ImageHostConfig) -> Result<UploadedI
                 &[("Accept", "application/json")],
                 &[],
                 "image",
-                filename,
-                mime,
-                &bytes,
-            )?
-        }
-        ImageHostProvider::Ptpimg => {
-            if cfg.api_key.is_empty() {
-                return Err("请先在「设置 → 图床上传」中填写 PTPImg API Key".to_string());
-            }
-            send_multipart(
-                &agent,
-                "https://ptpimg.me/upload.php",
-                &[
-                    ("Accept", "application/json"),
-                    ("Referer", "https://ptpimg.me/index.php"),
-                ],
-                &[("api_key", &cfg.api_key), ("format", "json")],
-                "file-upload[0]",
                 filename,
                 mime,
                 &bytes,
@@ -514,6 +528,421 @@ pub fn upload_image_file(path: &Path, cfg: &ImageHostConfig) -> Result<UploadedI
     Ok(res)
 }
 
+#[derive(Clone)]
+struct SlowPicsSession {
+    xsrf_token: String,
+    cookie_header: String,
+    browser_id: String,
+    fetched_at: Instant,
+}
+
+fn slowpics_session_cache() -> &'static Mutex<Option<SlowPicsSession>> {
+    static CACHE: OnceLock<Mutex<Option<SlowPicsSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+const SLOWPICS_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn fetch_slowpics_session(agent: &ureq::Agent, force_refresh: bool) -> Result<SlowPicsSession, String> {
+    if !force_refresh {
+        if let Ok(guard) = slowpics_session_cache().lock() {
+            if let Some(ref sess) = *guard {
+                if sess.fetched_at.elapsed() < Duration::from_secs(600) {
+                    return Ok(sess.clone());
+                }
+            }
+        }
+    }
+
+    let resp = agent
+        .get("https://slow.pics/collection")
+        .set("User-Agent", SLOWPICS_UA)
+        .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(429, _) => {
+                "Slow.pics 请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string()
+            }
+            ureq::Error::Status(code, _) => format!("连接 Slow.pics 失败 (HTTP {code})"),
+            ureq::Error::Transport(t) => format!("连接 Slow.pics 网络错误: {t}"),
+        })?;
+
+    let mut cookies = Vec::new();
+    let mut xsrf = String::new();
+    for raw_cookie in resp.all("set-cookie") {
+        if let Some(kv) = raw_cookie.split(';').next().map(str::trim) {
+            if !kv.is_empty() {
+                cookies.push(kv.to_string());
+                if let Some(val) = kv.strip_prefix("XSRF-TOKEN=") {
+                    xsrf = val.to_string();
+                }
+            }
+        }
+    }
+    let _ = resp.into_string();
+
+    if xsrf.is_empty() {
+        return Err("未能从 Slow.pics 获取 XSRF-TOKEN 会话凭证".to_string());
+    }
+
+    let browser_id = random_uuid_v4();
+    cookies.push(format!("BROWSER-ID={browser_id}"));
+    let sess = SlowPicsSession {
+        xsrf_token: xsrf,
+        cookie_header: cookies.join("; "),
+        browser_id,
+        fetched_at: Instant::now(),
+    };
+
+    if let Ok(mut guard) = slowpics_session_cache().lock() {
+        *guard = Some(sess.clone());
+    }
+    Ok(sess)
+}
+
+fn build_text_multipart_body(fields: &[(String, String)]) -> (String, Vec<u8>) {
+    let boundary = format!(
+        "----BDMenuSnapSlowPics{:016x}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
+    );
+    let mut body = Vec::with_capacity(1024);
+    for (k, v) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(v.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// 解析 Slow.pics `/upload/collection` 返回的 `(collectionUuid, key, imageUuids)`。
+fn parse_slowpics_collection_init(raw: &str) -> Result<(String, String, Vec<String>), String> {
+    let val: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Slow.pics 创建合集响应解析失败: {e}"))?;
+    let col_uuid = val
+        .get("collectionUuid")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Slow.pics 响应缺少 collectionUuid: {raw}"))?
+        .to_string();
+    let key = val
+        .get("key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Slow.pics 响应缺少 key: {raw}"))?
+        .to_string();
+
+    let mut image_uuids = Vec::new();
+    if let Some(arr) = val.get("images").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                image_uuids.push(s.to_string());
+            } else if let Some(inner) = item.as_array() {
+                for s in inner.iter().filter_map(|v| v.as_str()) {
+                    image_uuids.push(s.to_string());
+                }
+            }
+        }
+    }
+    if image_uuids.is_empty() {
+        return Err(format!("Slow.pics 未分配图片 UUID: {raw}"));
+    }
+    Ok((col_uuid, key, image_uuids))
+}
+
+/// 将单张或多张本地截图打包上传为一个无损 Slow.pics 合集（自动关闭 `Optimize images` 保留原画 PNG）。
+pub fn upload_slowpics_collection(
+    paths: &[PathBuf],
+    collection_name: &str,
+    cfg: &ImageHostConfig,
+) -> Result<UploadedImage, String> {
+    if paths.is_empty() {
+        return Err("没有可上传的截图".to_string());
+    }
+
+    struct PreparedImg {
+        filename: String,
+        stem: String,
+        mime: &'static str,
+        bytes: Vec<u8>,
+        sha256: String,
+    }
+
+    let mut prepared = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !p.is_file() {
+            return Err(format!("截图文件不存在: {}", p.display()));
+        }
+        let bytes = fs::read(p).map_err(|e| format!("读取截图文件失败: {e}"))?;
+        if bytes.is_empty() {
+            return Err(format!("截图文件为空: {}", p.display()));
+        }
+        let filename = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("screenshot.png")
+            .to_string();
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("screenshot")
+            .to_string();
+        let sha256 = sha256_hex(&bytes);
+        prepared.push(PreparedImg {
+            filename,
+            stem,
+            mime: guess_mime(p),
+            bytes,
+            sha256,
+        });
+    }
+
+    let agent = build_agent(&cfg.proxy)?;
+    let title = if collection_name.trim().is_empty() {
+        "BDMenuSnap"
+    } else {
+        collection_name.trim()
+    };
+
+    // 若缓存会话失效遇 403，自动刷新一次 XSRF 会话重试
+    let mut last_err = String::new();
+    let mut sess_opt = None;
+    let mut init_raw = String::new();
+
+    for attempt in 0..2 {
+        let sess = fetch_slowpics_session(&agent, attempt > 0)?;
+        let mut fields: Vec<(String, String)> = vec![
+            ("collectionName".into(), title.to_string()),
+            ("browserId".into(), sess.browser_id.clone()),
+            // 严格关闭 Optimize images，确保原画无损 PNG 直存
+            ("optimizeImages".into(), "false".into()),
+            ("stripHdr".into(), "false".into()),
+            ("desiredFileType".into(), "image/png".into()),
+            ("hentai".into(), "false".into()),
+            ("public".into(), "false".into()),
+            ("removeAfter".into(), String::new()),
+        ];
+        for (i, item) in prepared.iter().enumerate() {
+            fields.push((format!("images[{i}].name"), item.stem.clone()));
+            fields.push((format!("images[{i}].hentai"), "false".into()));
+            fields.push((format!("images[{i}].hashSum"), item.sha256.clone()));
+            fields.push((format!("images[{i}].sortOrder"), i.to_string()));
+        }
+
+        let (ct, body) = build_text_multipart_body(&fields);
+        let req = agent
+            .post("https://slow.pics/upload/collection")
+            .set("User-Agent", SLOWPICS_UA)
+            .set("Accept", "*/*")
+            .set("Content-Type", &ct)
+            .set("Cookie", &sess.cookie_header)
+            .set("X-XSRF-TOKEN", &sess.xsrf_token)
+            .set("Origin", "https://slow.pics")
+            .set("Referer", "https://slow.pics/collection")
+            .set("Sec-Fetch-Site", "same-origin")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Dest", "empty");
+
+        match req.send_bytes(&body) {
+            Ok(resp) => {
+                init_raw = resp
+                    .into_string()
+                    .map_err(|e| format!("读取 Slow.pics 响应失败: {e}"))?;
+                sess_opt = Some(sess);
+                break;
+            }
+            Err(ureq::Error::Status(403, _)) if attempt == 0 => {
+                if let Ok(mut guard) = slowpics_session_cache().lock() {
+                    *guard = None;
+                }
+                last_err = "Slow.pics 会话失效 (HTTP 403)".to_string();
+                continue;
+            }
+            Err(ureq::Error::Status(429, _)) => {
+                return Err("Slow.pics 请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string());
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let txt = resp.into_string().unwrap_or_default();
+                let brief: String = txt.chars().take(200).collect();
+                return Err(format!("Slow.pics 创建合集失败 (HTTP {code}): {brief}"));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(format!("Slow.pics 网络连接失败: {t}"));
+            }
+        }
+    }
+
+    let Some(sess) = sess_opt else {
+        return Err(if last_err.is_empty() {
+            "Slow.pics 创建合集失败".to_string()
+        } else {
+            last_err
+        });
+    };
+
+    let (col_uuid, col_key, img_uuids) = parse_slowpics_collection_init(&init_raw)?;
+    if img_uuids.len() < prepared.len() {
+        return Err(format!(
+            "Slow.pics 返回图片槽位数不足 ({} < {})",
+            img_uuids.len(),
+            prepared.len()
+        ));
+    }
+
+    let referer = format!("https://slow.pics/c/{col_key}/edit");
+    for (item, img_uuid) in prepared.iter().zip(img_uuids.iter()) {
+        let url = format!("https://slow.pics/upload/image/{img_uuid}");
+        let headers = [
+            ("User-Agent", SLOWPICS_UA),
+            ("Accept", "*/*"),
+            ("Cookie", sess.cookie_header.as_str()),
+            ("X-XSRF-TOKEN", sess.xsrf_token.as_str()),
+            ("Origin", "https://slow.pics"),
+            ("Referer", referer.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Mode", "cors"),
+            ("Sec-Fetch-Dest", "empty"),
+        ];
+        let fields = [
+            ("collectionUuid", col_uuid.as_str()),
+            ("imageUuid", img_uuid.as_str()),
+            ("browserId", sess.browser_id.as_str()),
+            ("originalName", item.filename.as_str()),
+        ];
+        send_multipart(
+            &agent,
+            &url,
+            &headers,
+            &fields,
+            "file",
+            &item.filename,
+            item.mime,
+            &item.bytes,
+        )?;
+    }
+
+    let page_url = format!("https://slow.pics/c/{col_key}");
+    let mut res = UploadedImage {
+        provider: ImageHostProvider::SlowPics,
+        direct_url: page_url.clone(),
+        viewer_url: Some(page_url),
+        thumb_url: None,
+        formatted: String::new(),
+    };
+    res.formatted = res.format_with(cfg.link_format);
+    Ok(res)
+}
+
+/// 零依赖纯标准库 RFC 6234 SHA-256（小写 64 位十六进制），供 Slow.pics `hashSum` 使用。
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+/// 生成标准格式 UUID v4（无需额外依赖）。
+fn random_uuid_v4() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut bytes = [0u8; 16];
+    let s1 = RandomState::new().build_hasher().finish();
+    let s2 = RandomState::new().build_hasher().finish()
+        ^ (chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64);
+    bytes[..8].copy_from_slice(&s1.to_le_bytes());
+    bytes[8..].copy_from_slice(&s2.to_le_bytes());
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,10 +980,34 @@ mod tests {
     }
 
     #[test]
-    fn ptpimg_and_imgbb_and_custom_json_parsing_works() {
-        let ptp = r#"[{"code":"abc123","ext":"png"}]"#;
-        let (u, _, _) = parse_provider_response(ImageHostProvider::Ptpimg, "", ptp).unwrap();
-        assert_eq!(u, "https://ptpimg.me/abc123.png");
+    fn picx_slowpics_imgbb_and_custom_json_parsing_works() {
+        let picx = r#"{"status_code":200,"image":{"url":"https://picx.cx/images/abc.png","url_viewer":"https://picx.cx/image/abc","medium":{"url":"https://picx.cx/images/abc.md.png"}}}"#;
+        let (u, v, t) = parse_provider_response(ImageHostProvider::Picx, "", picx).unwrap();
+        assert_eq!(u, "https://picx.cx/images/abc.png");
+        assert_eq!(v.as_deref(), Some("https://picx.cx/image/abc"));
+        assert_eq!(t.as_deref(), Some("https://picx.cx/images/abc.md.png"));
+
+        let slow_init = r#"{"collectionUuid":"16f904e5-ea12-41fb-817f-78f7a3fe9bc9","images":[["d9147ecd-cd4b-4c9a-9935-b9a98755010c","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]],"key":"g0AdOKvR"}"#;
+        let (cid, key, uuids) = parse_slowpics_collection_init(slow_init).unwrap();
+        assert_eq!(cid, "16f904e5-ea12-41fb-817f-78f7a3fe9bc9");
+        assert_eq!(key, "g0AdOKvR");
+        assert_eq!(uuids.len(), 2);
+
+        let slow_img = UploadedImage {
+            provider: ImageHostProvider::SlowPics,
+            direct_url: "https://slow.pics/c/g0AdOKvR".to_string(),
+            viewer_url: Some("https://slow.pics/c/g0AdOKvR".to_string()),
+            thumb_url: None,
+            formatted: String::new(),
+        };
+        assert_eq!(
+            slow_img.format_with(ImageLinkFormat::BbcodeThumb),
+            "[url=https://slow.pics/c/g0AdOKvR]https://slow.pics/c/g0AdOKvR[/url]"
+        );
+        assert_eq!(
+            slow_img.format_with(ImageLinkFormat::Markdown),
+            "[Slow.pics](https://slow.pics/c/g0AdOKvR)"
+        );
 
         let imgbb = r#"{"data":{"url":"https://i.ibb.co/x/shot.png","url_viewer":"https://ibb.co/x","thumb":{"url":"https://i.ibb.co/x/th.png"}}}"#;
         let (u2, v2, t2) = parse_provider_response(ImageHostProvider::Imgbb, "", imgbb).unwrap();
@@ -570,5 +1023,20 @@ mod tests {
 
         let (u4, _, _) = parse_provider_response(ImageHostProvider::Custom, "", custom).unwrap();
         assert_eq!(u4, "https://cdn.example.com/a.png");
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_legacy_ptpimg_falls_back() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 老配置里残留 "Ptpimg" 时平滑回退到 Pixhost
+        let p: ImageHostProvider = serde_json::from_str("\"Ptpimg\"").unwrap();
+        assert_eq!(p, ImageHostProvider::Pixhost);
     }
 }

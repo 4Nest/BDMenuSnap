@@ -950,7 +950,17 @@ impl WebAppState {
     pub fn take_capture(&self, mode: CaptureMode) -> Result<ShotItemDto, String> {
         self.touch_viewer();
         let pb = self.playback_snapshot();
-        let (disc_name, hdr_snap, is_bdj, main_secs, auto_upload, host_cfg) = {
+        let (
+            disc_name,
+            hdr_snap,
+            is_bdj,
+            main_secs,
+            auto_upload,
+            host_cfg,
+            opt_enabled,
+            opt_level,
+            opt_path,
+        ) = {
             let inner = self.inner.lock().map_err(|_| "锁异常")?;
             let disc = inner
                 .collection
@@ -973,6 +983,9 @@ impl WebAppState {
                 main_secs,
                 inner.cfg.image_host_auto_upload,
                 ImageHostConfig::from_app(&inner.cfg),
+                inner.cfg.png_optipng_enabled,
+                inner.cfg.png_optipng_level,
+                inner.cfg.optipng_path.clone(),
             )
         };
 
@@ -1078,6 +1091,21 @@ impl WebAppState {
             }
         };
 
+        if opt_enabled {
+            if auto_upload {
+                if let Ok(res) = crate::png_opt::optimize_png_file(&dest, opt_level, &opt_path) {
+                    shot_dto.file_bytes = res.after_bytes;
+                    shot_dto.size_label = format_bytes(res.after_bytes);
+                }
+            } else {
+                let p_bg = dest.clone();
+                let bin_bg = opt_path.clone();
+                std::thread::spawn(move || {
+                    let _ = crate::png_opt::optimize_png_file(&p_bg, opt_level, &bin_bg);
+                });
+            }
+        }
+
         if auto_upload {
             if let Ok(uploaded) = image_host::upload_image_file(&dest, &host_cfg) {
                 if let Ok(mut inner) = self.inner.lock() {
@@ -1180,10 +1208,88 @@ impl WebAppState {
     }
 
     pub fn upload_shots_batch(&self, rel_paths: Vec<String>) -> Result<UploadBatchResultDto, String> {
-        let host_cfg = {
+        let (host_cfg, disc_title) = {
             let inner = self.inner.lock().map_err(|_| "锁异常")?;
-            ImageHostConfig::from_app(&inner.cfg)
+            let title = inner
+                .collection
+                .as_ref()
+                .and_then(|c| c.discs.get(inner.active_disc_idx))
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "BDMenuSnap".to_string());
+            (ImageHostConfig::from_app(&inner.cfg), title)
         };
+
+        if host_cfg.provider == ImageHostProvider::SlowPics && !rel_paths.is_empty() {
+            let mut resolved = Vec::with_capacity(rel_paths.len());
+            let mut items = Vec::with_capacity(rel_paths.len());
+            let mut err_count = 0usize;
+            for rel in &rel_paths {
+                match self.resolve_shot_file(rel) {
+                    Ok(p) => resolved.push((rel.clone(), p)),
+                    Err(e) => {
+                        err_count += 1;
+                        items.push(UploadBatchItemDto {
+                            rel_path: rel.clone(),
+                            ok: false,
+                            uploaded: None,
+                            error: Some(e),
+                        });
+                    }
+                }
+            }
+            if resolved.is_empty() {
+                return Ok(UploadBatchResultDto {
+                    ok_count: 0,
+                    err_count,
+                    joined_text: String::new(),
+                    items,
+                });
+            }
+            let abs_paths: Vec<PathBuf> = resolved.iter().map(|(_, p)| p.clone()).collect();
+            match image_host::upload_slowpics_collection(&abs_paths, &disc_title, &host_cfg) {
+                Ok(mut u) => {
+                    u.formatted = u.format_with(host_cfg.link_format);
+                    if let Ok(mut inner) = self.inner.lock() {
+                        for (_, p) in &resolved {
+                            inner.uploaded_shots.insert(p.clone(), u.clone());
+                        }
+                    }
+                    let ok_count = resolved.len();
+                    for (rel, _) in resolved {
+                        items.push(UploadBatchItemDto {
+                            rel_path: rel,
+                            ok: true,
+                            uploaded: Some(u.clone()),
+                            error: None,
+                        });
+                    }
+                    return Ok(UploadBatchResultDto {
+                        ok_count,
+                        err_count,
+                        joined_text: u.formatted,
+                        items,
+                    });
+                }
+                Err(e) => {
+                    for (rel, _) in resolved {
+                        err_count += 1;
+                        items.push(UploadBatchItemDto {
+                            rel_path: rel,
+                            ok: false,
+                            uploaded: None,
+                            error: Some(e.clone()),
+                        });
+                    }
+                    return Ok(UploadBatchResultDto {
+                        ok_count: 0,
+                        err_count,
+                        joined_text: String::new(),
+                        items,
+                    });
+                }
+            }
+        }
+
         let mut items = Vec::with_capacity(rel_paths.len());
         let mut ok_count = 0usize;
         let mut err_count = 0usize;

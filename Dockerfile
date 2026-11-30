@@ -18,6 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       ffmpeg \
+      optipng \
       vlc-bin \
       vlc-plugin-base \
       vlc-plugin-video-output \

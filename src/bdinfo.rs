@@ -72,6 +72,8 @@ pub struct BdChapterInfo {
 #[derive(Debug, Clone)]
 pub struct BdPlaylistInfo {
     pub name: String,
+    /// 与经典 BDInfo 一致的共享片段分组编号（从 1 开始；共享同一 M2TS 的播放列表归同组）
+    pub group: usize,
     pub duration_secs: f64,
     pub total_bytes: u64,
     pub total_bitrate_kbps: u32,
@@ -93,6 +95,7 @@ pub struct BdPlaylistInfo {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BdInfoReport {
+    pub bdmv_path: String,
     pub disc_title: String,
     pub disc_label: String,
     pub index_version: String,
@@ -433,6 +436,7 @@ pub fn scan_bdmv(bdmv_dir: &Path, fallback_label: &str, region_hint: &str) -> Re
     if let Some(first) = playlists.first_mut() {
         first.is_main = true;
     }
+    assign_playlist_groups(&mut playlists);
 
     let is_uhd = index_version == "INDX0300"
         || playlists
@@ -469,6 +473,7 @@ pub fn scan_bdmv(bdmv_dir: &Path, fallback_label: &str, region_hint: &str) -> Re
     };
 
     Ok(BdInfoReport {
+        bdmv_path: bdmv_dir.to_string_lossy().to_string(),
         disc_title,
         disc_label,
         index_version,
@@ -789,6 +794,7 @@ fn parse_mpls_file(path: &Path, stream_sizes: &HashMap<String, u64>) -> Option<B
 
     Some(BdPlaylistInfo {
         name,
+        group: 0,
         duration_secs: total_dur,
         total_bytes,
         total_bitrate_kbps,
@@ -1228,7 +1234,56 @@ pub fn fmt_hms_ms(secs: f64) -> String {
     format!("{h}:{m:02}:{s:02}.{ms:03}")
 }
 
-fn fmt_thousands(v: u64) -> String {
+/// 按共享 M2TS 片段的连通分量分配经典 BDInfo `Group` 编号（从 1 开始，按当前排序首现顺序递增）。
+fn assign_playlist_groups(playlists: &mut [BdPlaylistInfo]) {
+    let n = playlists.len();
+    if n == 0 {
+        return;
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    fn union(p: &mut [usize], a: usize, b: usize) {
+        let ra = find(p, a);
+        let rb = find(p, b);
+        if ra != rb {
+            p[rb] = ra;
+        }
+    }
+
+    let mut clip_owner: HashMap<&str, usize> = HashMap::new();
+    for (idx, pl) in playlists.iter().enumerate() {
+        for seg in &pl.segments {
+            if seg.clip_id.is_empty() {
+                continue;
+            }
+            if let Some(&first_idx) = clip_owner.get(seg.clip_id.as_str()) {
+                union(&mut parent, first_idx, idx);
+            } else {
+                clip_owner.insert(seg.clip_id.as_str(), idx);
+            }
+        }
+    }
+
+    let mut root_to_group: HashMap<usize, usize> = HashMap::new();
+    let mut next_group = 1usize;
+    for idx in 0..n {
+        let r = find(&mut parent, idx);
+        let g = *root_to_group.entry(r).or_insert_with(|| {
+            let cur = next_group;
+            next_group += 1;
+            cur
+        });
+        playlists[idx].group = g;
+    }
+}
+
+pub fn fmt_thousands(v: u64) -> String {
     let s = v.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().rev().enumerate() {
@@ -1271,5 +1326,46 @@ mod tests {
         assert_eq!(a.codec, "Dolby TrueHD Audio");
         assert_eq!(a.channels, "7.1");
         assert_eq!(a.language_name, "English");
+    }
+
+    #[test]
+    fn assign_playlist_groups_links_shared_clips() {
+        let mk = |name: &str, clips: &[&str]| BdPlaylistInfo {
+            name: name.to_string(),
+            group: 0,
+            duration_secs: 60.0,
+            total_bytes: 1000,
+            total_bitrate_kbps: 100,
+            segments: clips
+                .iter()
+                .map(|c| BdClipSegment {
+                    clip_id: (*c).to_string(),
+                    duration_secs: 60.0,
+                    file_bytes: 1000,
+                })
+                .collect(),
+            videos: vec![],
+            audios: vec![],
+            subtitles: vec![],
+            ig_streams: vec![],
+            chapters: vec![],
+            has_dolby_vision: false,
+            has_hdr10: false,
+            has_hdr10plus: false,
+            has_atmos: false,
+            is_loop_menu: false,
+            is_main: false,
+        };
+        let mut pls = vec![
+            mk("00001.MPLS", &["00003", "00002"]),
+            mk("00015.MPLS", &["00003"]),
+            mk("00007.MPLS", &["00010"]),
+            mk("00008.MPLS", &["00002", "00099"]),
+        ];
+        assign_playlist_groups(&mut pls);
+        assert_eq!(pls[0].group, 1);
+        assert_eq!(pls[1].group, 1);
+        assert_eq!(pls[2].group, 2);
+        assert_eq!(pls[3].group, 1);
     }
 }

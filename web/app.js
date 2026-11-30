@@ -880,7 +880,7 @@
       c.classList.toggle("active", c.dataset.fmt === ihFormat);
     });
     const needEp = ["Chevereto", "Lsky", "Custom"].includes(ihProvider);
-    const needKey = ["Imgbb", "Ptpimg", "Chevereto", "Lsky", "Custom"].includes(ihProvider);
+    const needKey = ["Picx", "Imgbb", "Chevereto", "Lsky", "Custom"].includes(ihProvider);
     $("ih-row-endpoint").classList.toggle("hidden", !needEp);
     $("ih-row-key").classList.toggle("hidden", !needKey);
     $("ih-row-custom").classList.toggle("hidden", ihProvider !== "Custom");

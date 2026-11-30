@@ -11,11 +11,12 @@ use crate::config::{
     load_config, normalize_path, save_config, AppConfig, CaptureMode, HdrToneMapAlgo, ShotNaming,
     ThemeMode,
 };
-use crate::disc::{resolve_disc_collection, sanitize_filename, DiscCollection, DiscInfo};
+use crate::disc::{format_bytes, resolve_disc_collection, sanitize_filename, DiscCollection, DiscInfo};
 use crate::hdr_tonemap::HdrToneMapParams;
 use crate::hdmv::{self, ExportOptions, ExportProgress, IgsClipSummary};
 use crate::icons::load_brand_logo_color_image;
 use crate::image_host::{self, ImageHostConfig, UploadedImage};
+use crate::png_opt::PngOptWorker;
 use crate::popup_menu::{cursor_screen_pos, show_styled_popup, MenuAnchor, MenuEntry};
 use crate::theme::{apply_theme, install_fonts, Palette};
 use crate::tooltip::FloatingTooltip;
@@ -132,6 +133,21 @@ pub enum ActiveModal {
     Lightbox(usize),
     CommandPalette,
     Shortcuts,
+    BdInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BdInfoModalTab {
+    Streams,
+    Chapters,
+    Report,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BdInfoReportKind {
+    QuickSummary,
+    FullReport,
+    OgmChapters,
 }
 
 pub struct GalleryShot {
@@ -229,6 +245,8 @@ pub struct DiscSnapApp {
     upload_rx: Receiver<UploadMsg>,
     native_cap_tx: Sender<NativeCapMsg>,
     native_cap_rx: Receiver<NativeCapMsg>,
+    png_opt_worker: PngOptWorker,
+    pending_auto_upload: HashSet<PathBuf>,
 
     // BDInfo 异步扫描与视图状态
     pub bdinfo_report: Option<BdInfoReport>,
@@ -237,6 +255,9 @@ pub struct DiscSnapApp {
     pub bdinfo_err: Option<String>,
     pub bdinfo_selected_pl: usize,
     pub bdinfo_show_chapters: bool,
+    pub bdinfo_hide_short: bool,
+    pub bdinfo_modal_tab: BdInfoModalTab,
+    pub bdinfo_report_kind: BdInfoReportKind,
 
     // Airspace 安全模态层
     pub modal: ActiveModal,
@@ -299,6 +320,8 @@ impl DiscSnapApp {
         let last_window_size = cfg.window_size;
         let (upload_tx, upload_rx) = mpsc::channel();
         let (native_cap_tx, native_cap_rx) = mpsc::channel();
+        let opt_wake = cc.egui_ctx.clone();
+        let png_opt_worker = PngOptWorker::spawn(move || opt_wake.request_repaint());
 
         Self {
             cfg,
@@ -335,12 +358,17 @@ impl DiscSnapApp {
             upload_rx,
             native_cap_tx,
             native_cap_rx,
+            png_opt_worker,
+            pending_auto_upload: HashSet::new(),
             bdinfo_report: None,
             bdinfo_rx: None,
             bdinfo_loading: false,
             bdinfo_err: None,
             bdinfo_selected_pl: 0,
             bdinfo_show_chapters: false,
+            bdinfo_hide_short: false,
+            bdinfo_modal_tab: BdInfoModalTab::Streams,
+            bdinfo_report_kind: BdInfoReportKind::QuickSummary,
             modal: ActiveModal::None,
             settings_tab: SettingsTab::General,
             draft_cfg: None,
@@ -1039,12 +1067,14 @@ impl DiscSnapApp {
 
         if pending.is_empty() {
             let fmt = self.cfg.image_host_link_format;
+            let mut seen_lines = HashSet::new();
             let lines: Vec<String> = paths
                 .iter()
                 .filter_map(|p| existing_map.get(p).map(|u| u.format_with(fmt)))
+                .filter(|line| seen_lines.insert(line.clone()))
                 .collect();
             if !lines.is_empty() {
-                let msg = format!("已复制全部 {} 张图床链接 ({})", lines.len(), fmt.label());
+                let msg = format!("已复制全部 {} 张图床链接 ({})", paths.len(), fmt.label());
                 self.copy_text_to_clipboard(lines.join("\n"), &msg);
             }
             return;
@@ -1055,6 +1085,10 @@ impl DiscSnapApp {
             self.uploading_shots.insert(p.clone());
         }
         let host_cfg = ImageHostConfig::from_app(&self.cfg);
+        let disc_title = self
+            .active_disc()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "BDMenuSnap".to_string());
         self.set_toast(
             format!(
                 "正在批量上传 {} 张截图至 {}...",
@@ -1067,11 +1101,20 @@ impl DiscSnapApp {
         let tx = self.upload_tx.clone();
         let wake = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let mut results = Vec::with_capacity(pending.len());
-            for p in pending {
-                let res = image_host::upload_image_file(&p, &host_cfg);
-                results.push((p, res));
-            }
+            let results = if host_cfg.provider == crate::config::ImageHostProvider::SlowPics {
+                // Slow.pics 批量打包为同一个无损 Collection 合集，避免触发频控且只生成 1 个合集链接
+                match image_host::upload_slowpics_collection(&pending, &disc_title, &host_cfg) {
+                    Ok(u) => pending.into_iter().map(|p| (p, Ok(u.clone()))).collect(),
+                    Err(e) => pending.into_iter().map(|p| (p, Err(e.clone()))).collect(),
+                }
+            } else {
+                let mut out = Vec::with_capacity(pending.len());
+                for p in pending {
+                    let res = image_host::upload_image_file(&p, &host_cfg);
+                    out.push((p, res));
+                }
+                out
+            };
             let _ = tx.send(UploadMsg::BatchDone { results });
             wake.request_repaint();
         });
@@ -2225,7 +2268,16 @@ impl DiscSnapApp {
                         false,
                         3,
                     );
-                    if self.cfg.image_host_auto_upload {
+                    if self.cfg.png_optipng_enabled {
+                        self.png_opt_worker.enqueue(
+                            shot_path.clone(),
+                            self.cfg.png_optipng_level,
+                            self.cfg.optipng_path.clone(),
+                        );
+                        if self.cfg.image_host_auto_upload {
+                            self.pending_auto_upload.insert(shot_path);
+                        }
+                    } else if self.cfg.image_host_auto_upload {
                         self.upload_shot(shot_path, false);
                     }
                 }
@@ -2389,10 +2441,12 @@ impl DiscSnapApp {
                         }
                     }
                     let fmt = self.cfg.image_host_link_format;
+                    let mut seen_lines = HashSet::new();
                     let all_lines: Vec<String> = self
                         .gallery
                         .iter()
                         .filter_map(|g| self.uploaded_shots.get(&g.path).map(|u| u.format_with(fmt)))
+                        .filter(|line| seen_lines.insert(line.clone()))
                         .collect();
                     if !all_lines.is_empty() {
                         if let Ok(mut cb) = Clipboard::new() {
@@ -2400,14 +2454,15 @@ impl DiscSnapApp {
                         }
                     }
                     if err_cnt == 0 {
-                        self.set_toast(
+                        let summary = if all_lines.len() == 1 && ok_cnt > 1 {
+                            format!("批量上传完成 ({ok_cnt} 张) · 已复制合集链接")
+                        } else {
                             format!(
-                                "批量上传完成 ({ok_cnt} 张) · 已复制全部 {} 张链接",
+                                "批量上传完成 ({ok_cnt} 张) · 已复制全部 {} 条链接",
                                 all_lines.len()
-                            ),
-                            false,
-                            4,
-                        );
+                            )
+                        };
+                        self.set_toast(summary, false, 4);
                     } else {
                         self.set_toast(
                             format!("批量上传完成：成功 {ok_cnt}、失败 {err_cnt} ({last_err})"),
@@ -2416,6 +2471,33 @@ impl DiscSnapApp {
                         );
                     }
                 }
+            }
+        }
+
+        // 接收后台 OptiPNG 无损体积优化结果
+        let mut opt_done = Vec::new();
+        while let Some(res) = self.png_opt_worker.try_recv() {
+            opt_done.push(res);
+        }
+        for res in opt_done {
+            if let Some(item) = self.gallery.iter_mut().find(|g| g.path == res.path) {
+                item.file_bytes = res.after_bytes;
+            }
+            if res.saved_bytes() > 0 && !self.batch_uploading && self.uploading_shots.is_empty() {
+                self.set_toast(
+                    format!(
+                        "{} 无损瘦身: {} → {} (-{:.1}%)",
+                        res.engine,
+                        format_bytes(res.before_bytes),
+                        format_bytes(res.after_bytes),
+                        res.saved_percent()
+                    ),
+                    false,
+                    3,
+                );
+            }
+            if self.pending_auto_upload.remove(&res.path) {
+                self.upload_shot(res.path, false);
             }
         }
 

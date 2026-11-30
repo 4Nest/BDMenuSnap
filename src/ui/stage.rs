@@ -278,11 +278,7 @@ fn show_empty_stage(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
                     });
                 });
                 ui.add_space(4.0);
-                let y = ui.cursor().min.y;
-                ui.painter().line_segment(
-                    [pos2(ui.min_rect().min.x, y), pos2(ui.min_rect().max.x, y)],
-                    Stroke::new(1.0, p.hairline),
-                );
+                crate::ui::side_panel::draw_hsep(ui, p.hairline);
                 ui.add_space(4.0);
 
                 for (idx, item) in app.cfg.recent_discs.iter().take(6).enumerate() {

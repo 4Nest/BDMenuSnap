@@ -219,20 +219,42 @@ impl HdrOutputMode {
 }
 
 /// 截图一键上传图床服务商。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ImageHostProvider {
     /// Pixhost：免 API Key 开箱即用，PT 发种常用（支持缩略图 BBCode 与直链推导）
     Pixhost,
+    /// Slow.pics：免 API Key 开箱即用，自动关闭 Optimize images 保留原画无损 PNG，支持批量打包为单个合集
+    SlowPics,
+    /// PicX (picx.cx)：基于 Chevereto v4 API，仅需填写 API Key
+    Picx,
     /// ImgBB：支持直链、展示页与缩略图（需 API Key）
     Imgbb,
-    /// PTPImg：PT 圈首选原图图床（需 API Key）
-    Ptpimg,
     /// Chevereto v3/v4 兼容图床（需接口 URL + API Key）
     Chevereto,
     /// Lsky Pro 兰空图床（需接口 URL + Bearer Token）
     Lsky,
     /// 自定义通用 HTTP Multipart 图床接口
     Custom,
+}
+
+impl<'de> Deserialize<'de> for ImageHostProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "Pixhost" => Self::Pixhost,
+            "SlowPics" => Self::SlowPics,
+            "Picx" => Self::Picx,
+            "Imgbb" => Self::Imgbb,
+            "Chevereto" => Self::Chevereto,
+            "Lsky" => Self::Lsky,
+            "Custom" => Self::Custom,
+            // 兼容旧配置中已移除的 Ptpimg 或其它历史值，平滑回退到默认免 Key 图床
+            _ => Self::Pixhost,
+        })
+    }
 }
 
 impl Default for ImageHostProvider {
@@ -242,10 +264,11 @@ impl Default for ImageHostProvider {
 }
 
 impl ImageHostProvider {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Pixhost,
+        Self::SlowPics,
+        Self::Picx,
         Self::Imgbb,
-        Self::Ptpimg,
         Self::Chevereto,
         Self::Lsky,
         Self::Custom,
@@ -254,8 +277,9 @@ impl ImageHostProvider {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pixhost => "Pixhost (免Key)",
+            Self::SlowPics => "Slow.pics (免Key)",
+            Self::Picx => "PicX (picx.cx)",
             Self::Imgbb => "ImgBB",
-            Self::Ptpimg => "PTPImg",
             Self::Chevereto => "Chevereto",
             Self::Lsky => "Lsky Pro",
             Self::Custom => "自定义 HTTP",
@@ -269,7 +293,7 @@ impl ImageHostProvider {
     pub fn needs_api_key(self) -> bool {
         matches!(
             self,
-            Self::Imgbb | Self::Ptpimg | Self::Chevereto | Self::Lsky
+            Self::Picx | Self::Imgbb | Self::Chevereto | Self::Lsky
         )
     }
 
@@ -322,6 +346,10 @@ impl ImageLinkFormat {
 
 fn default_upload_field_name() -> String {
     "file".to_string()
+}
+
+fn default_optipng_level() -> u8 {
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +484,14 @@ pub struct AppConfig {
     #[serde(default)]
     pub image_host_auto_upload: bool,
 
+    // PNG 无损压缩降体积（OptiPNG）
+    #[serde(default = "default_true")]
+    pub png_optipng_enabled: bool,
+    #[serde(default = "default_optipng_level")]
+    pub png_optipng_level: u8,
+    #[serde(default)]
+    pub optipng_path: String,
+
     // 外观与工作台记忆
     #[serde(default)]
     pub theme_mode: ThemeMode,
@@ -507,6 +543,9 @@ impl Default for AppConfig {
             image_host_proxy: String::new(),
             image_host_link_format: ImageLinkFormat::default(),
             image_host_auto_upload: false,
+            png_optipng_enabled: true,
+            png_optipng_level: default_optipng_level(),
+            optipng_path: String::new(),
             theme_mode: ThemeMode::default(),
             show_side_panel: true,
             volume: default_volume(),
@@ -527,6 +566,8 @@ impl AppConfig {
         self.last_dir = strip_win_verbatim_str(self.last_dir.trim());
         self.custom_vlc = strip_win_verbatim_str(self.custom_vlc.trim());
         self.custom_java = strip_win_verbatim_str(self.custom_java.trim());
+        self.optipng_path = strip_win_verbatim_str(self.optipng_path.trim());
+        self.png_optipng_level = self.png_optipng_level.clamp(1, 5);
 
         let reg = self.bluray_region.trim().to_ascii_uppercase();
         self.bluray_region = match reg.as_str() {

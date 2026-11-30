@@ -4,16 +4,18 @@
 //! 3. Ctrl+K 命令面板（模糊搜索直达合集切盘、标题/章节、动作）
 //! 4. 快捷键速查弹窗（F1）
 
+use crate::bdinfo::{fmt_hms_ms, fmt_thousands, BdInfoReport, BdPlaylistInfo, StreamKind};
 use crate::config::{
     CaptureMode, HdrOutputMode, HdrToneMapAlgo, HwDecodeMode, ImageHostProvider, ImageLinkFormat,
     ShotNaming, ThemeMode,
 };
-use crate::disc::format_bytes;
+use crate::disc::{format_bytes, sanitize_filename};
 use crate::icons::{icon_button, icon_text_button, primary_action_button, Icon};
 use crate::theme::Palette;
+use crate::ui::side_panel::{extras_tag_colors, truncate_with_ellipsis};
 use crate::ui::{
-    copy_image_file_async, fmt_ms, open_default_viewer, open_in_explorer, ActiveModal,
-    DiscSnapApp, SettingsTab, SideTab,
+    copy_image_file_async, fmt_ms, fmt_secs, open_default_viewer, open_in_explorer, ActiveModal,
+    BdInfoModalTab, BdInfoReportKind, DiscSnapApp, SettingsTab, SideTab,
 };
 use crate::vlc::VlcCmd;
 use eframe::egui::{
@@ -44,6 +46,7 @@ pub fn show(app: &mut DiscSnapApp, ctx: &egui::Context) {
         ActiveModal::Lightbox(idx) => show_lightbox_modal(app, ctx, &p, idx),
         ActiveModal::CommandPalette => show_command_palette(app, ctx, &p),
         ActiveModal::Shortcuts => show_shortcuts_modal(app, ctx, &p),
+        ActiveModal::BdInfo => show_bdinfo_modal(app, ctx, &p),
     }
 }
 
@@ -62,7 +65,7 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                 .inner_margin(egui::Margin::same(0.0))
                 .show(ui, |ui| {
                     ui.set_width(660.0);
-                    ui.set_height(452.0);
+                    ui.set_height(486.0);
 
                     // 顶栏
                     egui::Frame::none()
@@ -97,7 +100,7 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                     draw_line(ui, p.hairline);
 
                     // 主体：左分类导航 + 右内容（显式重置子容器为 top_down 竖向排版）
-                    let body_h = 348.0;
+                    let body_h = 382.0;
                     ui.allocate_ui_with_layout(
                         vec2(660.0, body_h),
                         Layout::left_to_right(Align::Min),
@@ -265,6 +268,54 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                                                                 }
                                                             });
                                                         });
+                                                        let opt_ver = crate::png_opt::detect_optipng_version_cached(&draft.optipng_path);
+                                                        setting_row(
+                                                            ui,
+                                                            p,
+                                                            "PNG 无损压缩",
+                                                            Some("截图后在后台静默调用 OptiPNG（optipng.sourceforge.net）纯无损压缩降体积，零画质损失；未检测到 optipng 时自动回退内置无损编码"),
+                                                            |ui| {
+                                                                ui.vertical(|ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        clean_checkbox(
+                                                                            ui,
+                                                                            p,
+                                                                            &mut draft.png_optipng_enabled,
+                                                                            "使用 OptiPNG 自动无损降体积",
+                                                                        );
+                                                                        let (badge_txt, bg, fg) = if let Some(ref v) = opt_ver {
+                                                                            (v.as_str(), p.success_bg, p.success)
+                                                                        } else {
+                                                                            ("内置无损兜底", p.surface, p.text_muted)
+                                                                        };
+                                                                        draw_inline_pill(ui, badge_txt, 10.0, bg, fg, 5.5, 2.0);
+                                                                    });
+                                                                    if draft.png_optipng_enabled {
+                                                                        ui.add_space(4.0);
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.label(
+                                                                                RichText::new("压缩级别")
+                                                                                    .size(11.0)
+                                                                                    .color(p.text_muted),
+                                                                            );
+                                                                            for (lv, lbl) in [
+                                                                                (1u8, "O1 极速"),
+                                                                                (2u8, "O2 推荐"),
+                                                                                (3u8, "O3 高压"),
+                                                                                (4u8, "O4"),
+                                                                                (5u8, "O5"),
+                                                                            ] {
+                                                                                ui.selectable_value(
+                                                                                    &mut draft.png_optipng_level,
+                                                                                    lv,
+                                                                                    lbl,
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
                                                         setting_row(
                                                             ui,
                                                             p,
@@ -564,7 +615,7 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                                                             ui,
                                                             p,
                                                             "图床服务",
-                                                            Some("Pixhost 免 API Key 开箱即用；支持 ImgBB / PTPImg / Chevereto / Lsky Pro 及任意 HTTP Multipart 图床"),
+                                                            Some("Pixhost / Slow.pics 免 API Key 开箱即用（Slow.pics 自动关闭 Optimize images 保留原画无损 PNG，批量上传合并为单个合集）；支持 PicX (picx.cx) / ImgBB / Chevereto / Lsky Pro 及自定义 HTTP"),
                                                             |ui| {
                                                                 ui.horizontal_wrapped(|ui| {
                                                                     for prov in ImageHostProvider::ALL {
@@ -1469,6 +1520,9 @@ fn show_command_palette(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette)
                 app.cfg.show_side_panel = true;
                 app.side_tab = SideTab::BdInfo;
                 crate::config::save_config(&app.cfg);
+                if app.bdinfo_report.is_some() {
+                    app.open_modal(ActiveModal::BdInfo);
+                }
             }
             PaletteCmd::CopyBdInfoSummary => {
                 if let Some(ref rep) = app.bdinfo_report {
@@ -1584,9 +1638,1364 @@ fn draw_shortcuts_grid(ui: &mut Ui, p: &Palette) {
 }
 
 fn draw_line(ui: &mut Ui, color: Color32) {
-    let y = ui.cursor().min.y;
-    ui.painter().line_segment(
-        [pos2(ui.min_rect().min.x, y), pos2(ui.min_rect().max.x, y)],
-        Stroke::new(1.0, color),
+    crate::ui::side_panel::draw_hsep(ui, color);
+}
+
+/// 专业 BDInfo 三栏联动分析器大窗（现代暗/浅双主题，对标并超越经典 BDInfoGUI）。
+fn show_bdinfo_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) {
+    let Some(report) = app.bdinfo_report.clone() else {
+        app.close_modal();
+        return;
+    };
+
+    if app.bdinfo_selected_pl >= report.playlists.len() {
+        app.bdinfo_selected_pl = 0;
+    }
+
+    let screen = ctx.screen_rect();
+    let win_w = (screen.width() - 56.0).clamp(740.0, 1080.0);
+    let win_h = (screen.height() - 56.0).clamp(500.0, 740.0);
+
+    let mut should_close = false;
+    let mut copy_job: Option<(String, String)> = None;
+    let mut export_txt_job: Option<(String, String)> = None;
+    let mut open_bdmv_dir = false;
+
+    egui::Area::new(egui::Id::new("bdinfo_inspector_modal"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(p.chrome)
+                .stroke(Stroke::new(1.0, p.border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(0.0))
+                .show(ui, |ui| {
+                    ui.set_width(win_w);
+                    ui.set_height(win_h);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                    // 1. 顶栏 Header（52px）
+                    let header_h = 52.0;
+                    let sel_idx = app.bdinfo_selected_pl;
+                    ui.allocate_ui_with_layout(
+                        vec2(win_w, header_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(16.0, 0.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(win_w - 32.0);
+                                    ui.set_height(header_h);
+                                    ui.horizontal_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new("BDInfo")
+                                                .size(15.0)
+                                                .color(p.text_primary)
+                                                .strong(),
+                                        );
+
+                                        // 紧接特性单行微章（按右侧按钮预留空间安全裁剪，窄屏绝不碰撞）
+                                        let badges_max_x = ui.max_rect().max.x - 372.0;
+                                        for tag in report.extras_tags.iter().take(6) {
+                                            let font = FontId::monospace(10.5);
+                                            let est_w = ui
+                                                .painter()
+                                                .layout_no_wrap(tag.clone(), font, p.text_primary)
+                                                .size()
+                                                .x
+                                                + 14.0;
+                                            if ui.cursor().min.x + est_w > badges_max_x {
+                                                break;
+                                            }
+                                            let (bg, fg) = extras_tag_colors(p, tag);
+                                            draw_inline_pill(ui, tag, 10.5, bg, fg, 6.0, 2.5);
+                                        }
+
+                                        // 右侧动作组
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if icon_button(
+                                                ui,
+                                                p,
+                                                Icon::Close,
+                                                vec2(26.0, 26.0),
+                                                14.0,
+                                                true,
+                                                false,
+                                                "关闭 (Esc)",
+                                            )
+                                            .clicked()
+                                            {
+                                                should_close = true;
+                                            }
+                                            if icon_text_button(
+                                                ui,
+                                                p,
+                                                Some(Icon::ExternalLink),
+                                                "导出 .txt",
+                                                false,
+                                                true,
+                                                false,
+                                                true,
+                                                "将完整 BDInfo 报告另存为文本文件",
+                                            )
+                                            .clicked()
+                                            {
+                                                let base = sanitize_filename(&report.disc_label);
+                                                let pl_stem = report
+                                                    .playlists
+                                                    .get(sel_idx)
+                                                    .map(|pl| pl.name.trim_end_matches(".MPLS"))
+                                                    .unwrap_or("disc");
+                                                export_txt_job = Some((
+                                                    format!("BDInfo_{base}_{pl_stem}.txt"),
+                                                    report.format_full_report(sel_idx),
+                                                ));
+                                            }
+                                            let has_ch = report
+                                                .playlists
+                                                .get(sel_idx)
+                                                .map(|pl| !pl.chapters.is_empty())
+                                                .unwrap_or(false);
+                                            if icon_text_button(
+                                                ui,
+                                                p,
+                                                None,
+                                                "OGM 章节",
+                                                false,
+                                                has_ch,
+                                                false,
+                                                true,
+                                                "复制 OGM 章节文本（MKVToolNix 兼容）",
+                                            )
+                                            .clicked()
+                                            {
+                                                copy_job = Some((
+                                                    report.format_ogm_chapters(sel_idx),
+                                                    "已复制 OGM 章节列表".to_string(),
+                                                ));
+                                            }
+                                            if icon_text_button(
+                                                ui,
+                                                p,
+                                                None,
+                                                "完整报告",
+                                                false,
+                                                true,
+                                                false,
+                                                true,
+                                                "复制含章节与 IG 流的完整 BDInfo 报告",
+                                            )
+                                            .clicked()
+                                            {
+                                                copy_job = Some((
+                                                    report.format_full_report(sel_idx),
+                                                    "已复制完整 BDInfo 报告".to_string(),
+                                                ));
+                                            }
+                                            if primary_action_button(
+                                                ui,
+                                                p,
+                                                Icon::Copy,
+                                                "复制摘要",
+                                                true,
+                                                "复制标准 PT 站 BDInfo Quick Summary",
+                                            )
+                                            .clicked()
+                                            {
+                                                copy_job = Some((
+                                                    report.format_quick_summary(sel_idx),
+                                                    "已复制 BDInfo 摘要报告".to_string(),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                });
+                        },
+                    );
+
+                    draw_line(ui, p.hairline);
+
+                    // 2. 光盘摘要信息带（34px）
+                    let info_h = 34.0;
+                    let (info_rect, _) =
+                        ui.allocate_exact_size(vec2(win_w, info_h), Sense::hover());
+                    if ui.is_rect_visible(info_rect) {
+                        ui.painter()
+                            .rect_filled(info_rect, Rounding::ZERO, p.side_bg);
+                    }
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new().max_rect(info_rect.shrink2(vec2(16.0, 0.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                let title_font = FontId::proportional(12.0);
+                                let title_max = (win_w * 0.28).clamp(150.0, 300.0);
+                                let (shown_title, t_trunc) = truncate_with_ellipsis(
+                                    ui.painter(),
+                                    &report.disc_title,
+                                    &title_font,
+                                    title_max,
+                                );
+                                let t_resp = ui.label(
+                                    RichText::new(shown_title)
+                                        .size(12.0)
+                                        .color(p.text_primary)
+                                        .strong(),
+                                );
+                                if t_trunc {
+                                    crate::tooltip::hover_tip(&t_resp, &report.disc_title);
+                                }
+
+                                let sz_txt = if win_w >= 960.0 {
+                                    format!(
+                                        "{} ({} B)",
+                                        format_bytes(report.disc_size_bytes),
+                                        fmt_thousands(report.disc_size_bytes)
+                                    )
+                                } else {
+                                    format_bytes(report.disc_size_bytes)
+                                };
+                                meta_chip(ui, p, "体积", &sz_txt);
+                                meta_chip(
+                                    ui,
+                                    p,
+                                    "规范",
+                                    &format!(
+                                        "{} · {}",
+                                        if report.index_version.is_empty() {
+                                            "BDMV"
+                                        } else {
+                                            &report.index_version
+                                        },
+                                        report.protection
+                                    ),
+                                );
+                                meta_chip(ui, p, "流文件", &format!("{} M2TS", report.stream_count));
+                                if !report.region_hint.is_empty() {
+                                    meta_chip(ui, p, "区域", &report.region_hint);
+                                }
+
+                                if !report.bdmv_path.is_empty() {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            Icon::FolderLocate,
+                                            vec2(24.0, 24.0),
+                                            13.5,
+                                            true,
+                                            false,
+                                            &format!("在资源管理器定位: {}", report.bdmv_path),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_bdmv_dir = true;
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                    );
+
+                    draw_line(ui, p.hairline);
+
+                    // 3. 上半区：Playlists（左 57%）+ Stream Files（右 43%）并排联动
+                    let remain_h = (win_h - header_h - info_h - 3.0).max(320.0);
+                    let top_h = (remain_h * 0.43).clamp(168.0, 248.0);
+                    let left_w = (win_w * 0.57).round();
+                    let right_w = win_w - left_w - 1.0;
+
+                    ui.allocate_ui_with_layout(
+                        vec2(win_w, top_h),
+                        Layout::left_to_right(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                            // 左栏：Playlists 表格
+                            ui.allocate_ui_with_layout(
+                                vec2(left_w, top_h),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    show_modal_playlists_pane(
+                                        app, ui, p, &report, left_w, top_h,
+                                    );
+                                },
+                            );
+
+                            // 中间 1px 竖分隔线
+                            let (vr, _) =
+                                ui.allocate_exact_size(vec2(1.0, top_h), Sense::hover());
+                            ui.painter().line_segment(
+                                [vr.center_top(), vr.center_bottom()],
+                                Stroke::new(1.0, p.hairline),
+                            );
+
+                            // 右栏：Stream Files 表格
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w, top_h),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    let pl = report.playlists.get(app.bdinfo_selected_pl);
+                                    show_modal_segments_pane(ui, p, pl, right_w, top_h);
+                                },
+                            );
+                        },
+                    );
+
+                    draw_line(ui, p.hairline);
+
+                    // 4. 下半区：轨道明细 / 章节 / 标准报告预览
+                    let bottom_h = (remain_h - top_h - 1.0).max(160.0);
+                    let sel_idx = app.bdinfo_selected_pl;
+                    let pl = report.playlists.get(sel_idx);
+                    ui.allocate_ui_with_layout(
+                        vec2(win_w, bottom_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            show_modal_detail_tabs(
+                                app,
+                                ui,
+                                p,
+                                &report,
+                                sel_idx,
+                                pl,
+                                win_w,
+                                bottom_h,
+                                &mut copy_job,
+                            );
+                        },
+                    );
+                });
+        });
+
+    if should_close {
+        app.close_modal();
+    }
+    if open_bdmv_dir {
+        open_in_explorer(std::path::Path::new(&report.bdmv_path));
+    }
+    if let Some((text, toast)) = copy_job {
+        app.copy_text_to_clipboard(text, &toast);
+    }
+    if let Some((default_name, content)) = export_txt_job {
+        let initial_dir = std::path::PathBuf::from(&app.cfg.shots_dir);
+        let mut dlg = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("BDInfo 文本报告", &["txt"]);
+        if initial_dir.is_dir() {
+            dlg = dlg.set_directory(&initial_dir);
+        }
+        if let Some(dest) = dlg.save_file() {
+            match std::fs::write(&dest, content) {
+                Ok(_) => {
+                    let fname = dest
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("BDInfo.txt");
+                    app.set_toast(format!("已导出报告: {fname}"), false, 3);
+                }
+                Err(e) => {
+                    app.set_toast(format!("导出报告失败: {e}"), true, 4);
+                }
+            }
+        }
+    }
+}
+
+fn draw_inline_pill(
+    ui: &mut Ui,
+    text: &str,
+    font_size: f32,
+    bg: Color32,
+    fg: Color32,
+    pad_x: f32,
+    pad_y: f32,
+) {
+    let font = FontId::monospace(font_size);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let size = vec2((g.size().x + pad_x * 2.0).ceil(), (g.size().y + pad_y * 2.0).ceil());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+        ui.painter().galley(
+            pos2(rect.min.x + pad_x, rect.center().y - g.size().y * 0.5),
+            g,
+            Color32::TRANSPARENT,
+        );
+    }
+}
+
+fn meta_chip(ui: &mut Ui, p: &Palette, key: &str, val: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(RichText::new(key).size(11.0).color(p.text_muted));
+        ui.label(
+            RichText::new(val)
+                .monospace()
+                .size(11.0)
+                .color(p.text_secondary),
+        );
+    });
+}
+
+fn show_modal_playlists_pane(
+    app: &mut DiscSnapApp,
+    ui: &mut Ui,
+    p: &Palette,
+    report: &BdInfoReport,
+    width: f32,
+    height: f32,
+) {
+    let sel_idx = app.bdinfo_selected_pl;
+    let visible: Vec<usize> = report
+        .playlists
+        .iter()
+        .enumerate()
+        .filter(|(idx, pl)| {
+            !app.bdinfo_hide_short
+                || *idx == sel_idx
+                || pl.is_main
+                || (!pl.is_loop_menu && pl.duration_secs >= 10.0)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    // 子栏标题条（28px）
+    let bar_h = 28.0;
+    let (bar_r, _) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().max_rect(bar_r.shrink2(vec2(14.0, 0.0))),
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                let count_txt = if app.bdinfo_hide_short {
+                    format!("播放列表 ({}/{})", visible.len(), report.playlists.len())
+                } else {
+                    format!("播放列表 ({})", report.playlists.len())
+                };
+                ui.label(
+                    RichText::new(count_txt)
+                        .size(11.5)
+                        .color(p.text_secondary)
+                        .strong(),
+                );
+                if report.playlists.len() > 8 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let lbl = if app.bdinfo_hide_short { "显示全部" } else { "隐藏短片" };
+                        let font = FontId::proportional(10.5);
+                        let g = ui
+                            .painter()
+                            .layout_no_wrap(lbl.to_string(), font.clone(), p.text_secondary);
+                        let (r, resp) =
+                            ui.allocate_exact_size(vec2(g.size().x + 12.0, 18.0), Sense::click());
+                        if ui.is_rect_visible(r) {
+                            let (bg, fg) = if app.bdinfo_hide_short {
+                                (p.accent_soft, p.accent_text)
+                            } else if resp.hovered() {
+                                (p.surface_hover, p.text_primary)
+                            } else {
+                                (p.surface, p.text_muted)
+                            };
+                            ui.painter().rect_filled(r, Rounding::same(4.0), bg);
+                            ui.painter()
+                                .text(r.center(), Align2::CENTER_CENTER, lbl, font, fg);
+                        }
+                        if resp.clicked() {
+                            app.bdinfo_hide_short = !app.bdinfo_hide_short;
+                            ui.ctx().memory_mut(|m| m.surrender_focus(resp.id));
+                        }
+                    });
+                }
+            });
+        },
     );
+
+    // 固定表头（24px）
+    let th_h = 24.0;
+    let (th_r, _) = ui.allocate_exact_size(vec2(width, th_h), Sense::hover());
+    let c_bitrate = 72.0;
+    let c_size = 76.0;
+    let c_len = 72.0;
+    let c_group = 46.0;
+    let pad_l = 14.0;
+    let pad_r = 16.0;
+    let x_bitrate = th_r.max.x - pad_r;
+    let x_size = x_bitrate - c_bitrate;
+    let x_len = x_size - c_size;
+    let x_group = x_len - c_len - c_group * 0.5;
+    if ui.is_rect_visible(th_r) {
+        ui.painter().rect_filled(th_r, Rounding::ZERO, p.side_bg);
+        ui.painter().line_segment(
+            [pos2(th_r.min.x, th_r.min.y), pos2(th_r.max.x, th_r.min.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+        ui.painter().line_segment(
+            [pos2(th_r.min.x, th_r.max.y), pos2(th_r.max.x, th_r.max.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+        let hf = FontId::proportional(10.5);
+        ui.painter().text(
+            pos2(th_r.min.x + pad_l, th_r.center().y),
+            Align2::LEFT_CENTER,
+            "Playlist",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_group, th_r.center().y),
+            Align2::CENTER_CENTER,
+            "Group",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_len, th_r.center().y),
+            Align2::RIGHT_CENTER,
+            "Length",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_size, th_r.center().y),
+            Align2::RIGHT_CENTER,
+            "Size",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_bitrate, th_r.center().y),
+            Align2::RIGHT_CENTER,
+            "Bitrate",
+            hf,
+            p.text_muted,
+        );
+    }
+
+    // 滚动行区
+    let scroll_h = (height - bar_h - th_h).max(40.0);
+    let zebra = if p.is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 5)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 7)
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("bdinfo_modal_playlists")
+        .max_height(scroll_h)
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (row_ord, &i) in visible.iter().enumerate() {
+                let pl = &report.playlists[i];
+                let is_sel = i == app.bdinfo_selected_pl;
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 25.0), Sense::click());
+                if ui.is_rect_visible(r) {
+                    let bg = if is_sel {
+                        p.accent_soft
+                    } else if resp.hovered() {
+                        p.surface_hover
+                    } else if row_ord % 2 == 1 {
+                        zebra
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, Rounding::ZERO, bg);
+                    }
+                    if is_sel {
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(r.min, pos2(r.min.x + 3.0, r.max.y)),
+                            Rounding::ZERO,
+                            p.accent,
+                        );
+                    }
+
+                    let mf = FontId::monospace(11.0);
+                    let fg = if is_sel { p.accent_text } else { p.text_primary };
+                    let sub_fg = if is_sel { p.accent_text } else { p.text_secondary };
+
+                    let name_x = r.min.x + pad_l;
+                    let name_max_x = (x_group - c_group * 0.5 - 6.0).max(name_x + 48.0);
+                    let name_clip = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_max_x, r.max.y));
+                    let name_g = ui.painter().layout_no_wrap(pl.name.clone(), mf.clone(), fg);
+                    ui.painter().with_clip_rect(name_clip).galley(
+                        pos2(name_x, r.center().y - name_g.size().y * 0.5),
+                        name_g.clone(),
+                        Color32::TRANSPARENT,
+                    );
+                    if pl.is_main {
+                        let px = name_x + name_g.size().x + 6.0;
+                        if px + 28.0 <= name_max_x {
+                            let pr = Rect::from_center_size(
+                                pos2(px + 14.0, r.center().y),
+                                vec2(28.0, 15.0),
+                            );
+                            ui.painter().rect_filled(
+                                pr,
+                                Rounding::same(3.0),
+                                if is_sel { p.accent } else { p.accent_soft },
+                            );
+                            ui.painter().text(
+                                pr.center(),
+                                Align2::CENTER_CENTER,
+                                "主片",
+                                FontId::proportional(9.5),
+                                if is_sel { Color32::WHITE } else { p.accent_text },
+                            );
+                        }
+                    }
+
+                    ui.painter().text(
+                        pos2(x_group, r.center().y),
+                        Align2::CENTER_CENTER,
+                        format!("{}", pl.group),
+                        mf.clone(),
+                        p.text_muted,
+                    );
+                    ui.painter().text(
+                        pos2(x_len, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        fmt_secs(pl.duration_secs),
+                        mf.clone(),
+                        sub_fg,
+                    );
+                    ui.painter().text(
+                        pos2(x_size, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        format_bytes(pl.total_bytes),
+                        mf.clone(),
+                        sub_fg,
+                    );
+                    let br_txt = if pl.total_bitrate_kbps > 0 {
+                        format!("{:.2}M", pl.total_bitrate_kbps as f64 / 1000.0)
+                    } else {
+                        "—".to_string()
+                    };
+                    ui.painter().text(
+                        pos2(x_bitrate, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        br_txt,
+                        mf,
+                        p.text_muted,
+                    );
+                }
+                if resp.clicked() {
+                    app.bdinfo_selected_pl = i;
+                    ui.ctx().memory_mut(|m| m.surrender_focus(resp.id));
+                }
+            }
+        });
+}
+
+fn show_modal_segments_pane(
+    ui: &mut Ui,
+    p: &Palette,
+    pl: Option<&BdPlaylistInfo>,
+    width: f32,
+    height: f32,
+) {
+    let bar_h = 28.0;
+    let (bar_r, _) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().max_rect(bar_r.shrink2(vec2(14.0, 0.0))),
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                let heading = if let Some(pl) = pl {
+                    format!("流文件 · {} ({} 段)", pl.name, pl.segments.len())
+                } else {
+                    "流文件".to_string()
+                };
+                ui.label(
+                    RichText::new(heading)
+                        .size(11.5)
+                        .color(p.text_secondary)
+                        .strong(),
+                );
+                if let Some(pl) = pl {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {:.2} Mbps",
+                                format_bytes(pl.total_bytes),
+                                pl.total_bitrate_kbps as f64 / 1000.0
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                }
+            });
+        },
+    );
+
+    let th_h = 24.0;
+    let (th_r, _) = ui.allocate_exact_size(vec2(width, th_h), Sense::hover());
+    let pad_l = 12.0;
+    let pad_r = 12.0;
+    let c_size = 66.0;
+    let c_len = 58.0;
+    let c_in = 58.0;
+    let x_size = th_r.max.x - pad_r;
+    let x_len = x_size - c_size;
+    let x_in = x_len - c_len;
+    let x_idx = x_in - c_in - 14.0;
+    if ui.is_rect_visible(th_r) {
+        ui.painter().rect_filled(th_r, Rounding::ZERO, p.side_bg);
+        ui.painter().line_segment(
+            [pos2(th_r.min.x, th_r.min.y), pos2(th_r.max.x, th_r.min.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+        ui.painter().line_segment(
+            [pos2(th_r.min.x, th_r.max.y), pos2(th_r.max.x, th_r.max.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+        let hf = FontId::proportional(10.5);
+        ui.painter().text(
+            pos2(th_r.min.x + pad_l, th_r.center().y),
+            Align2::LEFT_CENTER,
+            "Stream File",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_idx, th_r.center().y),
+            Align2::CENTER_CENTER,
+            "#",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_in, th_r.center().y),
+            Align2::RIGHT_CENTER,
+            "Time In",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_len, th_r.center().y),
+            Align2::RIGHT_CENTER,
+            "Length",
+            hf.clone(),
+            p.text_muted,
+        );
+        ui.painter().text(
+            pos2(x_size, th_r.center().y),
+            Align2::RIGHT_CENTER,
+            "Size",
+            hf,
+            p.text_muted,
+        );
+    }
+
+    let scroll_h = (height - bar_h - th_h).max(40.0);
+    let zebra = if p.is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 5)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 7)
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("bdinfo_modal_segments")
+        .max_height(scroll_h)
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let Some(pl) = pl else {
+                return;
+            };
+            let mut acc_secs = 0.0f64;
+            for (idx, seg) in pl.segments.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 25.0), Sense::hover());
+                if ui.is_rect_visible(r) {
+                    let bg = if resp.hovered() {
+                        p.surface_hover
+                    } else if idx % 2 == 1 {
+                        zebra
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, Rounding::ZERO, bg);
+                    }
+                    let mf = FontId::monospace(11.0);
+                    ui.painter().text(
+                        pos2(r.min.x + pad_l, r.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{}.M2TS", seg.clip_id),
+                        mf.clone(),
+                        p.text_primary,
+                    );
+                    ui.painter().text(
+                        pos2(x_idx, r.center().y),
+                        Align2::CENTER_CENTER,
+                        format!("{}", idx + 1),
+                        mf.clone(),
+                        p.text_muted,
+                    );
+                    ui.painter().text(
+                        pos2(x_in, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        fmt_secs(acc_secs),
+                        mf.clone(),
+                        p.text_muted,
+                    );
+                    ui.painter().text(
+                        pos2(x_len, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        fmt_secs(seg.duration_secs),
+                        mf.clone(),
+                        p.text_secondary,
+                    );
+                    ui.painter().text(
+                        pos2(x_size, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        format_bytes(seg.file_bytes),
+                        mf,
+                        p.text_secondary,
+                    );
+                }
+                acc_secs += seg.duration_secs;
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_modal_detail_tabs(
+    app: &mut DiscSnapApp,
+    ui: &mut Ui,
+    p: &Palette,
+    report: &BdInfoReport,
+    sel_idx: usize,
+    pl: Option<&BdPlaylistInfo>,
+    width: f32,
+    height: f32,
+    copy_job: &mut Option<(String, String)>,
+) {
+    let tab_bar_h = 34.0;
+    let (tb_r, _) = ui.allocate_exact_size(vec2(width, tab_bar_h), Sense::hover());
+    if ui.is_rect_visible(tb_r) {
+        ui.painter().rect_filled(tb_r, Rounding::ZERO, p.side_bg);
+        ui.painter().line_segment(
+            [pos2(tb_r.min.x, tb_r.max.y), pos2(tb_r.max.x, tb_r.max.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+    }
+
+    let (v_cnt, a_cnt, s_cnt, ig_cnt, ch_cnt) = pl
+        .map(|x| {
+            (
+                x.videos.len(),
+                x.audios.len(),
+                x.subtitles.len(),
+                x.ig_streams.len(),
+                x.chapters.len(),
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0));
+
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().max_rect(tb_r.shrink2(vec2(14.0, 0.0))),
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let stream_lbl = format!("轨道明细 ({})", v_cnt + a_cnt + s_cnt + ig_cnt);
+                if modal_tab_btn(
+                    ui,
+                    p,
+                    &stream_lbl,
+                    app.bdinfo_modal_tab == BdInfoModalTab::Streams,
+                )
+                .clicked()
+                {
+                    app.bdinfo_modal_tab = BdInfoModalTab::Streams;
+                }
+                let ch_lbl = format!("章节时间码 ({ch_cnt})");
+                if modal_tab_btn(
+                    ui,
+                    p,
+                    &ch_lbl,
+                    app.bdinfo_modal_tab == BdInfoModalTab::Chapters,
+                )
+                .clicked()
+                {
+                    app.bdinfo_modal_tab = BdInfoModalTab::Chapters;
+                }
+                if modal_tab_btn(
+                    ui,
+                    p,
+                    "文本报告预览",
+                    app.bdinfo_modal_tab == BdInfoModalTab::Report,
+                )
+                .clicked()
+                {
+                    app.bdinfo_modal_tab = BdInfoModalTab::Report;
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match app.bdinfo_modal_tab {
+                        BdInfoModalTab::Streams => {
+                            let summary = if ig_cnt > 0 {
+                                format!(
+                                    "{v_cnt} 视频 · {a_cnt} 音轨 · {s_cnt} 字幕 · {ig_cnt} IG"
+                                )
+                            } else {
+                                format!("{v_cnt} 视频 · {a_cnt} 音轨 · {s_cnt} 字幕")
+                            };
+                            ui.label(
+                                RichText::new(summary)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        BdInfoModalTab::Chapters => {
+                            if let Some(pl) = pl {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "总时长 {}",
+                                        fmt_hms_ms(pl.duration_secs)
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                                );
+                            }
+                        }
+                        BdInfoModalTab::Report => {
+                            for (kind, lbl) in [
+                                (BdInfoReportKind::OgmChapters, "OGM 章节"),
+                                (BdInfoReportKind::FullReport, "Full Report"),
+                                (BdInfoReportKind::QuickSummary, "Quick Summary"),
+                            ] {
+                                let active = app.bdinfo_report_kind == kind;
+                                let font = FontId::monospace(10.5);
+                                let g = ui
+                                    .painter()
+                                    .layout_no_wrap(lbl.to_string(), font.clone(), p.text_secondary);
+                                let (r, resp) = ui.allocate_exact_size(
+                                    vec2(g.size().x + 12.0, 20.0),
+                                    Sense::click(),
+                                );
+                                if ui.is_rect_visible(r) {
+                                    let (bg, fg) = if active {
+                                        (p.accent_soft, p.accent_text)
+                                    } else if resp.hovered() {
+                                        (p.surface_hover, p.text_primary)
+                                    } else {
+                                        (p.surface, p.text_muted)
+                                    };
+                                    ui.painter().rect_filled(r, Rounding::same(4.0), bg);
+                                    ui.painter()
+                                        .text(r.center(), Align2::CENTER_CENTER, lbl, font, fg);
+                                }
+                                if resp.clicked() {
+                                    app.bdinfo_report_kind = kind;
+                                    ui.ctx().memory_mut(|m| m.surrender_focus(resp.id));
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        },
+    );
+
+    let body_h = (height - tab_bar_h).max(100.0);
+    match app.bdinfo_modal_tab {
+        BdInfoModalTab::Streams => {
+            show_modal_streams_table(ui, p, pl, width, body_h, copy_job);
+        }
+        BdInfoModalTab::Chapters => {
+            show_modal_chapters_table(ui, p, pl, width, body_h);
+        }
+        BdInfoModalTab::Report => {
+            let mut text = match app.bdinfo_report_kind {
+                BdInfoReportKind::QuickSummary => report.format_quick_summary(sel_idx),
+                BdInfoReportKind::FullReport => report.format_full_report(sel_idx),
+                BdInfoReportKind::OgmChapters => report.format_ogm_chapters(sel_idx),
+            };
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bdinfo_modal_report_preview")
+                        .max_height((body_h - 20.0).max(80.0))
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                vec2((width - 36.0).max(200.0), (body_h - 24.0).max(80.0)),
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(FontId::monospace(11.5))
+                                    .text_color(p.text_primary)
+                                    .frame(false)
+                                    .interactive(true),
+                            );
+                        });
+                });
+        }
+    }
+}
+
+fn modal_tab_btn(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 4.0, 34.0), Sense::click());
+    if ui.is_rect_visible(r) {
+        let fg = if active {
+            p.text_primary
+        } else if resp.hovered() {
+            p.text_secondary
+        } else {
+            p.text_muted
+        };
+        ui.painter()
+            .text(r.center(), Align2::CENTER_CENTER, label, font, fg);
+        if active {
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(r.min.x, r.max.y - 2.0), pos2(r.max.x, r.max.y)),
+                Rounding::same(1.0),
+                p.accent,
+            );
+        }
+    }
+    if resp.clicked() {
+        ui.ctx().memory_mut(|m| m.surrender_focus(resp.id));
+    }
+    resp
+}
+
+fn show_modal_streams_table(
+    ui: &mut Ui,
+    p: &Palette,
+    pl: Option<&BdPlaylistInfo>,
+    width: f32,
+    height: f32,
+    copy_job: &mut Option<(String, String)>,
+) {
+    let th_h = 24.0;
+    let (th_r, _) = ui.allocate_exact_size(vec2(width, th_h), Sense::hover());
+    let x_type = th_r.min.x + 14.0;
+    let x_codec = x_type + 58.0;
+    let x_lang = x_codec + 196.0;
+    let x_pid = x_lang + 102.0;
+    let x_desc = x_pid + 66.0;
+
+    if ui.is_rect_visible(th_r) {
+        ui.painter().rect_filled(th_r, Rounding::ZERO, p.chrome);
+        ui.painter().line_segment(
+            [pos2(th_r.min.x, th_r.max.y), pos2(th_r.max.x, th_r.max.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+        let hf = FontId::proportional(10.5);
+        for (x, title) in [
+            (x_type, "类型"),
+            (x_codec, "Codec"),
+            (x_lang, "Language"),
+            (x_pid, "PID"),
+            (x_desc, "Description"),
+        ] {
+            ui.painter().text(
+                pos2(x, th_r.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                hf.clone(),
+                p.text_muted,
+            );
+        }
+    }
+
+    let scroll_h = (height - th_h).max(60.0);
+    let zebra = if p.is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 5)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 7)
+    };
+
+    struct Row<'a> {
+        badge: &'static str,
+        badge_bg: Color32,
+        badge_fg: Color32,
+        codec: &'a str,
+        codec_fg: Color32,
+        lang: &'a str,
+        pid: u16,
+        desc: &'a str,
+    }
+
+    let mut rows: Vec<Row<'_>> = Vec::new();
+    if let Some(pl) = pl {
+        for v in &pl.videos {
+            let is_dv = v.kind == StreamKind::DolbyVisionEl;
+            let is_hdr = is_dv || !v.hdr_tags.is_empty();
+            rows.push(Row {
+                badge: if is_dv { "DV EL" } else { "VIDEO" },
+                badge_bg: if is_hdr { p.uhd_bg } else { p.accent_soft },
+                badge_fg: if is_hdr { p.uhd } else { p.accent_text },
+                codec: &v.codec,
+                codec_fg: if is_hdr { p.uhd } else { p.text_primary },
+                lang: "—",
+                pid: v.pid,
+                desc: &v.description,
+            });
+        }
+        for a in &pl.audios {
+            let is_obj = a.is_atmos || a.is_dtsx;
+            rows.push(Row {
+                badge: "AUDIO",
+                badge_bg: if is_obj { p.success_bg } else { p.bdj_bg },
+                badge_fg: if is_obj { p.success } else { p.bdj },
+                codec: &a.codec,
+                codec_fg: if is_obj { p.success } else { p.text_primary },
+                lang: &a.language_name,
+                pid: a.pid,
+                desc: &a.description,
+            });
+        }
+        for s in &pl.subtitles {
+            rows.push(Row {
+                badge: "PGS",
+                badge_bg: p.surface,
+                badge_fg: p.text_secondary,
+                codec: &s.codec,
+                codec_fg: p.text_secondary,
+                lang: &s.language_name,
+                pid: s.pid,
+                desc: &s.description,
+            });
+        }
+        for ig in &pl.ig_streams {
+            rows.push(Row {
+                badge: "IG",
+                badge_bg: p.warning_bg,
+                badge_fg: p.warning,
+                codec: &ig.codec,
+                codec_fg: p.warning,
+                lang: &ig.language_name,
+                pid: ig.pid,
+                desc: &ig.description,
+            });
+        }
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("bdinfo_modal_streams")
+        .max_height(scroll_h)
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if rows.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("当前播放列表未解析到轨道明细")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                });
+                return;
+            }
+            for (idx, row) in rows.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+                let desc_max_w = (r.max.x - x_desc - 16.0).max(80.0);
+                let codec_font = FontId::proportional(11.5);
+                let mono_font = FontId::monospace(11.0);
+                let (codec_shown, _) =
+                    truncate_with_ellipsis(ui.painter(), row.codec, &codec_font, 186.0);
+                let (desc_shown, desc_trunc) =
+                    truncate_with_ellipsis(ui.painter(), row.desc, &mono_font, desc_max_w);
+
+                if ui.is_rect_visible(r) {
+                    let bg = if resp.hovered() {
+                        p.surface_hover
+                    } else if idx % 2 == 1 {
+                        zebra
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, Rounding::ZERO, bg);
+                    }
+
+                    // 左侧语义类型微章
+                    let pill_r = Rect::from_center_size(
+                        pos2(x_type + 22.0, r.center().y),
+                        vec2(44.0, 17.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill_r, Rounding::same(3.5), row.badge_bg);
+                    ui.painter().text(
+                        pill_r.center(),
+                        Align2::CENTER_CENTER,
+                        row.badge,
+                        FontId::monospace(9.5),
+                        row.badge_fg,
+                    );
+
+                    ui.painter().text(
+                        pos2(x_codec, r.center().y),
+                        Align2::LEFT_CENTER,
+                        codec_shown,
+                        codec_font,
+                        row.codec_fg,
+                    );
+                    ui.painter().text(
+                        pos2(x_lang, r.center().y),
+                        Align2::LEFT_CENTER,
+                        row.lang,
+                        FontId::proportional(11.5),
+                        p.text_secondary,
+                    );
+                    ui.painter().text(
+                        pos2(x_pid, r.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("0x{:04X}", row.pid),
+                        mono_font.clone(),
+                        p.text_muted,
+                    );
+                    ui.painter().text(
+                        pos2(x_desc, r.center().y),
+                        Align2::LEFT_CENTER,
+                        desc_shown,
+                        mono_font,
+                        p.text_secondary,
+                    );
+                }
+                let full_line = format!(
+                    "{} | {} | 0x{:04X} | {}",
+                    row.codec, row.lang, row.pid, row.desc
+                );
+                if desc_trunc {
+                    crate::tooltip::hover_tip(&resp, &format!("{}（点击复制此轨）", row.desc));
+                } else {
+                    crate::tooltip::hover_tip(&resp, "点击复制此轨规格");
+                }
+                if resp.clicked() {
+                    *copy_job = Some((full_line, "已复制轨道规格".to_string()));
+                    ui.ctx().memory_mut(|m| m.surrender_focus(resp.id));
+                }
+            }
+        });
+}
+
+fn show_modal_chapters_table(
+    ui: &mut Ui,
+    p: &Palette,
+    pl: Option<&BdPlaylistInfo>,
+    width: f32,
+    height: f32,
+) {
+    let th_h = 24.0;
+    let (th_r, _) = ui.allocate_exact_size(vec2(width, th_h), Sense::hover());
+    let x_idx = th_r.min.x + 16.0;
+    let x_in = x_idx + 54.0;
+    let x_len = x_in + 124.0;
+    let x_bar = x_len + 108.0;
+
+    if ui.is_rect_visible(th_r) {
+        ui.painter().rect_filled(th_r, Rounding::ZERO, p.chrome);
+        ui.painter().line_segment(
+            [pos2(th_r.min.x, th_r.max.y), pos2(th_r.max.x, th_r.max.y)],
+            Stroke::new(1.0, p.hairline),
+        );
+        let hf = FontId::proportional(10.5);
+        for (x, title) in [
+            (x_idx, "#"),
+            (x_in, "Time In"),
+            (x_len, "Length"),
+            (x_bar, "片中位置分布"),
+        ] {
+            ui.painter().text(
+                pos2(x, th_r.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                hf.clone(),
+                p.text_muted,
+            );
+        }
+    }
+
+    let scroll_h = (height - th_h).max(60.0);
+    let zebra = if p.is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 5)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 7)
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("bdinfo_modal_chapters")
+        .max_height(scroll_h)
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let Some(pl) = pl else {
+                return;
+            };
+            if pl.chapters.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("当前播放列表不含章节标记")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                });
+                return;
+            }
+            let total = pl.duration_secs.max(0.001);
+            for (idx, ch) in pl.chapters.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 25.0), Sense::hover());
+                if ui.is_rect_visible(r) {
+                    let bg = if resp.hovered() {
+                        p.surface_hover
+                    } else if idx % 2 == 1 {
+                        zebra
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, Rounding::ZERO, bg);
+                    }
+                    let mf = FontId::monospace(11.0);
+                    ui.painter().text(
+                        pos2(x_idx, r.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{:02}", ch.index),
+                        mf.clone(),
+                        p.text_muted,
+                    );
+                    ui.painter().text(
+                        pos2(x_in, r.center().y),
+                        Align2::LEFT_CENTER,
+                        fmt_hms_ms(ch.time_secs),
+                        mf.clone(),
+                        p.text_primary,
+                    );
+                    ui.painter().text(
+                        pos2(x_len, r.center().y),
+                        Align2::LEFT_CENTER,
+                        fmt_secs(ch.duration_secs),
+                        mf,
+                        p.text_secondary,
+                    );
+
+                    // 极简进度槽呈现章节区间占比
+                    let bar_w = (r.max.x - x_bar - 18.0).max(60.0);
+                    let track_r = Rect::from_min_size(
+                        pos2(x_bar, r.center().y - 3.0),
+                        vec2(bar_w, 6.0),
+                    );
+                    ui.painter()
+                        .rect_filled(track_r, Rounding::same(3.0), p.surface);
+                    let f0 = (ch.time_secs / total).clamp(0.0, 1.0) as f32;
+                    let f1 = ((ch.time_secs + ch.duration_secs) / total).clamp(f0 as f64, 1.0) as f32;
+                    let seg_x0 = track_r.min.x + bar_w * f0;
+                    let seg_w = (bar_w * (f1 - f0)).max(3.0).min(track_r.max.x - seg_x0);
+                    let seg_r = Rect::from_min_size(pos2(seg_x0, track_r.min.y), vec2(seg_w, 6.0));
+                    ui.painter()
+                        .rect_filled(seg_r, Rounding::same(3.0), p.accent);
+                }
+            }
+        });
 }

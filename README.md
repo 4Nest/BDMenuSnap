@@ -26,14 +26,14 @@
 - **GPU 实时电影级 HDR → SDR 亮度与色调映射（60fps 免重启）**
   - 进程内零侵入热注入 `libdirect3d11_plugin.dll` 着色器，支持 **BT.2390 / Mobius / ACES Filmic / Reinhard / Hable** 5 种算法，以及目标亮度（`60–350 nits`）与源峰值基准（`400–10000 nits`）滑块 0ms 实时调节。
   - **4K 菜单按钮、章节缩略图与 PGS 字幕层同步映射**：针对 UHD BD-ROM 3.0 商业原盘采用 ST.2084 PQ + BT.2020 编码的 BD-J / IGS / PGS 图形层，实时执行同源 PQ→SDR 与 BT.2020→BT.709 色域还原，彻底告别按钮灰暗、章节缩略图发蒙问题，且在普通 SDR 蓝光 / DVD / HDR 直通下自动零损耗直通。
-  - **全端原始分辨率含菜单无损截图**：Windows 桌面端与 WebUI 通过 D3D11 GPU 离屏渲染直出与片源完全一致的原始分辨率无损 PNG（`1920×1080` / `3840×2160` / DVD 变形宽银幕矫正），彻底摆脱窗口缩放与显示器分辨率限制，同时完整保留 HDMV / BD-J / Pop-up 菜单图层与实时 HDR→SDR 映射；Linux 无头端通过 4K Xvfb 虚拟根屏按片源原始分辨率瞬时抓取。
+  - **全端原始分辨率含菜单无损截图 + OptiPNG 自动无损降体积**：Windows 桌面端与 WebUI 通过 D3D11 GPU 离屏渲染直出与片源完全一致的原始分辨率无损 PNG（`1920×1080` / `3840×2160` / DVD 变形宽银幕矫正），彻底摆脱窗口缩放与显示器分辨率限制，同时完整保留 HDMV / BD-J / Pop-up 菜单图层与实时 HDR→SDR 映射；Linux 无头端通过 4K Xvfb 虚拟根屏按片源原始分辨率瞬时抓取。截图落盘后自动在后台调用 [OptiPNG](https://optipng.sourceforge.net/)（未安装时平滑回退内置无损编码）纯无损压缩降体积，画质零损失。
 - **截图一键上传图床（桌面端 + WebUI 统一支持）**
-  - 内置 **Pixhost（免 API Key 开箱即用）**、**ImgBB**、**PTPImg**、**Chevereto (v3/v4)**、**Lsky Pro 兰空图床**及**自定义 HTTP Multipart** 图床支持，支持 HTTP 代理与系统 `HTTPS_PROXY` 继承。
-  - 支持单张点击一键上传、画廊一键批量上传、可选截图后自动上传，并自动按 **BBCode 缩略图（`[url=...][img]...[/img][/url]`） / BBCode 原图 / 原图直链 / Markdown** 格式写入剪贴板，直贴 PT 发种简介。
+  - 内置 **Pixhost（免 API Key）**、**Slow.pics（免 API Key，自动关闭 `Optimize images` 保留原画无损 PNG，批量上传自动打包为单个合集）**、**PicX (`picx.cx`)**、**ImgBB**、**Chevereto (v3/v4)**、**Lsky Pro 兰空图床**及**自定义 HTTP Multipart** 图床支持，支持 HTTP 代理与系统 `HTTPS_PROXY` 继承。
+  - 支持单张点击一键上传、画廊一键批量上传、可选截图后自动上传（自动等待 OptiPNG 无损降体积完成后再上传），并自动按 **BBCode 缩略图 / BBCode 原图 / 原图直链 / Markdown** 格式写入剪贴板，直贴 PT 发种简介。
 - **HDMV IGS 菜单零切割线修复**
   - 联合拦截 `libvlccore.dll!spu_Render` 与 `ID3D11DeviceContext::RSSetViewports`，在 480p–8K 任意窗口尺寸下彻底消除多块拼接 HDMV IGS 菜单的 1px 镂空横竖缝隙。
-- **纯 Rust 零依赖 BDInfo 解析器**
-  - 直接解析 `BDMV/PLAYLIST/*.mpls`、`CLIPINF/*.clpi` 与 `STREAM/*.m2ts` 头部，内置侧边栏直观展示片长、文件体积、码率、全部视频（HDR10 / Dolby Vision / Profile）、音频（TrueHD Atmos / DTS-HD MA / LPCM）、PGS 字幕与章节时间轴；支持一键复制 PT 站 **Quick Summary**、完整 BDInfo 报告与 OGM 章节。
+- **纯 Rust 零依赖 BDInfo 解析器与专业三栏分析视图**
+  - 直接解析 `BDMV/PLAYLIST/*.mpls`、`CLIPINF/*.clpi` 与 `STREAM/*.m2ts` 头部，支持共享片段自动分组（`Group`），提供精炼侧边栏与可一键展开的现代深/浅色三栏联动大窗（播放列表 / M2TS 流文件 / 轨道明细 / 章节分布 / 标准文本预览），支持一键复制 PT 站 **Quick Summary**、完整 BDInfo 报告、OGM 章节及导出 `.txt` 文件。
 - **高顺手桌面与远程 WebUI 双形态工作台**
   - 一键静音高速跳过片头直达主菜单（底栏按钮 / 快捷键 `N` / 自动跳过片头选项）。
   - 独立 Win32 DWM 圆角浮层右键菜单与浮层 Tooltip，彻底解决 Win32 子窗口 Airspace 遮挡。
@@ -58,7 +58,7 @@ docker compose up -d --build
 
 ```bash
 # 安装运行时依赖（仅跑 --bdinfo / --dump-hdmv 只需 ffmpeg）
-sudo apt install -y ffmpeg vlc-bin vlc-plugin-base vlc-plugin-video-output \
+sudo apt install -y ffmpeg optipng vlc-bin vlc-plugin-base vlc-plugin-video-output \
   libvlc5 libbluray2 libbluray-bdj openjdk-8-jre xvfb libx11-6 libxtst6
 
 # 编译纯 CLI + 内嵌 WebUI 版本
