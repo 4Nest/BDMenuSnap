@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/4Nest/BDMenuSnap/releases"><img src="https://img.shields.io/github/v/release/4Nest/BDMenuSnap?style=flat-square" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Docker-0078D6?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/rust-2021-orange?style=flat-square" alt="Rust" />
 </p>
 
@@ -31,16 +31,51 @@
   - 联合拦截 `libvlccore.dll!spu_Render` 与 `ID3D11DeviceContext::RSSetViewports`，在 480p–8K 任意窗口尺寸下彻底消除多块拼接 HDMV IGS 菜单的 1px 镂空横竖缝隙。
 - **纯 Rust 零依赖 BDInfo 解析器**
   - 直接解析 `BDMV/PLAYLIST/*.mpls`、`CLIPINF/*.clpi` 与 `STREAM/*.m2ts` 头部，内置侧边栏直观展示片长、文件体积、码率、全部视频（HDR10 / Dolby Vision / Profile）、音频（TrueHD Atmos / DTS-HD MA / LPCM）、PGS 字幕与章节时间轴；支持一键复制 PT 站 **Quick Summary**、完整 BDInfo 报告与 OGM 章节。
-- **高顺手桌面工作台体验**
+- **高顺手桌面与远程 WebUI 双形态工作台**
   - 一键静音高速跳过片头直达主菜单（底栏按钮 / 快捷键 `N` / 自动跳过片头选项）。
   - 独立 Win32 DWM 圆角浮层右键菜单与浮层 Tooltip，彻底解决 Win32 子窗口 Airspace 遮挡。
-  - 无损截图画廊、内置无损缩放灯箱、`Ctrl+K` 全局命令面板、安全移入回收站、暗色/亮色双主题与响应式防重叠底栏。
+  - **单二进制内嵌 WebUI（`--web`）+ Docker 开箱即用**：在 Linux VPS / NAS / Docker 中通过浏览器直接浏览授权目录树、点击/遥控 4K BD-J / HDMV / DVD 菜单、实时调节 HDR 映射、无损截图预览下载、查看 BDInfo 与离线导出 HDMV IGS；内置 `--root` 目录白名单沙箱与可选 `--password` Cookie 鉴权。
 
 ---
 
-## 快速开始（使用 Release 二进制）
+## Linux VPS / NAS / Docker WebUI 部署
 
-1. 从 [Releases](https://github.com/4Nest/BDMenuSnap/releases) 下载 `BDMenuSnap-v0.2.0-windows-x64.zip` 并解压。
+### 方式一：Docker Compose 一键部署（推荐，内置 VLC + JRE8 + Xvfb + BD-J 鼠标补丁）
+
+```bash
+git clone https://github.com/4Nest/BDMenuSnap.git
+cd BDMenuSnap
+# 编辑 docker-compose.yml，挂载媒体目录 /media:ro 并按需设置 BDMS_PASSWORD
+docker compose up -d --build
+```
+
+浏览器打开 `http://<服务器IP>:8787` 即可远程操作蓝光菜单与无损截图。
+
+### 方式二：Linux 原生编译单二进制（零桌面 GUI 依赖）
+
+```bash
+# 安装运行时依赖（仅跑 --bdinfo / --dump-hdmv 只需 ffmpeg）
+sudo apt install -y ffmpeg vlc-bin vlc-plugin-base vlc-plugin-video-output \
+  libvlc5 libbluray2 libbluray-bdj openjdk-8-jre xvfb libx11-6 libxtst6
+
+# 编译纯 CLI + 内嵌 WebUI 版本
+cargo build --release --locked --no-default-features --features web
+
+# 启动 WebUI（公网监听请务必设置 --password 或环境变量 BDMS_PASSWORD）
+./target/release/bdmenu-snap --web \
+  --listen 0.0.0.0:8787 \
+  --root /data/bluray \
+  --shots-dir /data/shots \
+  --password "your-strong-password"
+```
+
+> Windows 本机也可直接运行 `bdmenu-snap.exe --web --root "D:\BluRay"` 启用同一套 WebUI。
+
+---
+
+## 快速开始（Windows 桌面版）
+
+1. 从 [Releases](https://github.com/4Nest/BDMenuSnap/releases) 下载 `BDMenuSnap-v0.3.0-windows-x64.zip` 并解压。
 2. 准备 VLC 与 Java 运行时（二选一）：
    - **便携模式（推荐）**：将 64 位 **VLC 3.0.21** 解压至程序同级 `runtime\vlc\`；如需运行 BD-J Java 菜单，将 64 位 **JRE 8** 解压至 `runtime\jre8\`。
    - **系统安装模式**：直接安装 64 位 VLC 3.0.x 与 JRE 8，或在「设置 → 引擎与解码」中指定自定义 VLC / JRE 路径。

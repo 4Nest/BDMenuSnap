@@ -1,0 +1,19 @@
+services:
+  bdmenu-snap:
+    build: .
+    container_name: bdmenu-snap
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      BDMS_LISTEN: "0.0.0.0:8787"
+      BDMS_ROOTS: "/media"
+      BDMS_SHOTS_DIR: "/shots"
+      BDMS_REGION: "A"
+      # 公网部署请务必取消下方注释并设置强密码：
+      # BDMS_PASSWORD: "change-me-strong-password"
+    volumes:
+      # 将你的蓝光 / DVD / ISO 媒体库按只读挂载到 /media
+      - /path/to/your/bluray:/media:ro
+      # 截图与 HDMV 离线导出持久化目录
+      - ./shots:/shots

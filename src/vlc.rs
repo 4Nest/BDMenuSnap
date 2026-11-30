@@ -5,9 +5,12 @@
 
 use crate::config::{normalize_path, HdrOutputMode, HwDecodeMode};
 use crate::hdr_tonemap::{tonemap_rgba8_inplace, HdrSignalKind, HdrToneMapParams};
+#[cfg(feature = "gui")]
 use arboard::{Clipboard, ImageData};
 use chrono::Local;
 use libloading::{Library, Symbol};
+use serde::Serialize;
+#[cfg(feature = "gui")]
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -46,7 +49,7 @@ struct ChapterDescription {
     psz_name: *mut c_char,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum PlayerState {
     #[default]
     Idle,
@@ -79,13 +82,13 @@ impl PlayerState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TrackItem {
     pub id: i32,
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TitleItem {
     pub index: i32,
     pub name: String,
@@ -93,14 +96,14 @@ pub struct TitleItem {
     pub is_menu: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChapterItem {
     pub index: i32,
     pub name: String,
     pub time_offset_ms: i64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PlaybackSnapshot {
     pub state: PlayerState,
     pub playing: bool,
@@ -128,6 +131,8 @@ pub struct EngineOptions {
     pub hw_decode: HwDecodeMode,
     pub disc_caching_ms: u32,
     pub hdr_output_mode: HdrOutputMode,
+    /// 无头服务端模式（WebUI）开启静音虚拟音频输出 `--aout=dummy`，避免 VPS 无声卡告警或本机出声
+    pub headless_audio_dummy: bool,
 }
 
 pub enum VlcCmd {
@@ -225,6 +230,7 @@ pub fn project_root() -> PathBuf {
     ed
 }
 
+#[cfg(windows)]
 pub fn find_vlc_dir(custom: Option<&str>) -> Option<PathBuf> {
     let root = project_root();
     let mut cands = Vec::new();
@@ -242,6 +248,34 @@ pub fn find_vlc_dir(custom: Option<&str>) -> Option<PathBuf> {
     cands.into_iter().find(|d| d.join("libvlc.dll").is_file())
 }
 
+#[cfg(not(windows))]
+pub fn find_vlc_dir(custom: Option<&str>) -> Option<PathBuf> {
+    let root = project_root();
+    let mut cands = Vec::new();
+    if let Some(c) = custom {
+        if !c.is_empty() {
+            cands.push(PathBuf::from(c));
+        }
+    }
+    if let Ok(env_v) = std::env::var("VLC_DIR") {
+        cands.push(PathBuf::from(env_v));
+    }
+    cands.push(root.join("runtime").join("vlc"));
+    for sys in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/usr/local/lib",
+    ] {
+        cands.push(PathBuf::from(sys));
+    }
+    cands
+        .into_iter()
+        .find(|d| d.join("libvlc.so.5").is_file() || d.join("libvlc.so").is_file())
+}
+
+#[cfg(windows)]
 pub fn find_java_home(custom: Option<&str>) -> Option<PathBuf> {
     let root = project_root();
     let mut cands = Vec::new();
@@ -280,8 +314,51 @@ pub fn find_java_home(custom: Option<&str>) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
+pub fn find_java_home(custom: Option<&str>) -> Option<PathBuf> {
+    let root = project_root();
+    let mut cands = Vec::new();
+    if let Some(c) = custom {
+        if !c.is_empty() {
+            cands.push(PathBuf::from(c));
+        }
+    }
+    cands.push(root.join("runtime").join("jre8"));
+    if let Ok(jh) = std::env::var("JAVA_HOME") {
+        cands.push(PathBuf::from(jh));
+    }
+    for fixed in [
+        "/usr/lib/jvm/java-8-openjdk-amd64",
+        "/usr/lib/jvm/java-8-openjdk-arm64",
+        "/usr/lib/jvm/java-1.8.0-openjdk",
+        "/usr/lib/jvm/default-java",
+    ] {
+        cands.push(PathBuf::from(fixed));
+    }
+    if let Ok(rd) = fs::read_dir("/usr/lib/jvm") {
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        entries.sort();
+        cands.extend(entries);
+    }
+    for home in cands {
+        for rel in [
+            "jre/lib/amd64/server/libjvm.so",
+            "lib/amd64/server/libjvm.so",
+            "jre/lib/aarch64/server/libjvm.so",
+            "lib/aarch64/server/libjvm.so",
+            "lib/server/libjvm.so",
+        ] {
+            if home.join(rel).is_file() {
+                return Some(home);
+            }
+        }
+    }
+    None
+}
+
 fn sync_env_var(key: &str, val: &str) {
     std::env::set_var(key, val);
+    #[cfg(windows)]
     if let Ok(msvcrt) = unsafe { Library::new("msvcrt.dll") } {
         if let Ok(putenv) =
             unsafe { msvcrt.get::<unsafe extern "C" fn(*const c_char) -> c_int>(b"_putenv\0") }
@@ -308,7 +385,10 @@ struct VlcEngine {
     fn_media_release: unsafe extern "C" fn(*mut c_void),
     fn_mp_set_media: unsafe extern "C" fn(*mut c_void, *mut c_void),
     fn_mp_release: unsafe extern "C" fn(*mut c_void),
+    #[cfg(windows)]
     fn_mp_set_hwnd: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    #[cfg(not(windows))]
+    fn_mp_set_xwindow: unsafe extern "C" fn(*mut c_void, u32),
     fn_mp_play: unsafe extern "C" fn(*mut c_void) -> c_int,
     fn_mp_stop: unsafe extern "C" fn(*mut c_void),
     fn_mp_pause: unsafe extern "C" fn(*mut c_void),
@@ -352,11 +432,19 @@ struct VlcEngine {
 impl VlcEngine {
     fn new(opts: &EngineOptions) -> Result<Self, String> {
         let vlc_dir = find_vlc_dir(opts.custom_vlc.as_deref())
-            .ok_or_else(|| "未找到 VLC 目录（需要 libvlc.dll）".to_string())?;
+            .ok_or_else(|| "未找到 VLC 运行时（Windows 需 libvlc.dll，Linux 需 libvlc.so.5）".to_string())?;
         let java_home = find_java_home(opts.custom_java.as_deref());
 
-        let plugins = vlc_dir.join("plugins");
-        sync_env_var("VLC_PLUGIN_PATH", &plugins.to_string_lossy());
+        let plugins = if vlc_dir.join("plugins").is_dir() {
+            vlc_dir.join("plugins")
+        } else if vlc_dir.join("vlc").join("plugins").is_dir() {
+            vlc_dir.join("vlc").join("plugins")
+        } else {
+            vlc_dir.join("plugins")
+        };
+        if plugins.is_dir() {
+            sync_env_var("VLC_PLUGIN_PATH", &plugins.to_string_lossy());
+        }
 
         // 为 BD-J Java 原盘配置高速本地便携缓存与持久化根目录，消除 Java SecurityManager 权限告警
         let root = project_root();
@@ -367,54 +455,79 @@ impl VlcEngine {
         sync_env_var("LIBBLURAY_CACHE_ROOT", &bdj_cache.to_string_lossy());
         sync_env_var("LIBBLURAY_PERSISTENT_ROOT", &bdj_storage.to_string_lossy());
         sync_env_var("LIBBLURAY_PERSISTENT_STORAGE", "1");
-        // 阻断 BD-J 嵌入式 JVM 发起外网 BD-Live / Analytics 探测（如索尼新盘 alpha.connect-blu.net），
-        // 避免高延迟/超时拖过片头导致主菜单 Xlet 空指针崩溃黑屏，并显著加快所有 BD-J 原盘进菜单速度。
+        // 阻断 BD-J 嵌入式 JVM 发起外网 BD-Live / Analytics 探测，避免超时拖垮进菜单速度
         if std::env::var("_JAVA_OPTIONS").unwrap_or_default().is_empty() {
             sync_env_var(
                 "_JAVA_OPTIONS",
                 "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1",
             );
         }
-        if let Ok(rd) = fs::read_dir(plugins.join("access")) {
-            if let Some(jar) = rd.filter_map(|e| e.ok().map(|x| x.path())).find(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.starts_with("libbluray-j2se-") && s.ends_with(".jar"))
-                    .unwrap_or(false)
-            }) {
-                sync_env_var("LIBBLURAY_CP", &jar.to_string_lossy());
+
+        // 定位 libbluray-j2se-*.jar（兼容便携目录与 Linux /usr/share/java）
+        let jar_search_dirs = [
+            plugins.join("access"),
+            PathBuf::from("/usr/share/java"),
+            root.join("runtime").join("bdj"),
+        ];
+        'jar_loop: for dir in &jar_search_dirs {
+            if let Ok(rd) = fs::read_dir(dir) {
+                if let Some(jar) = rd.filter_map(|e| e.ok().map(|x| x.path())).find(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.starts_with("libbluray-j2se-") && s.ends_with(".jar"))
+                        .unwrap_or(false)
+                }) {
+                    sync_env_var("LIBBLURAY_CP", &jar.to_string_lossy());
+                    break 'jar_loop;
+                }
             }
         }
 
-        let mut path_parts = vec![vlc_dir.to_string_lossy().to_string()];
+        #[cfg(windows)]
+        {
+            let mut path_parts = vec![vlc_dir.to_string_lossy().to_string()];
+            if let Some(ref jh) = java_home {
+                sync_env_var("JAVA_HOME", &jh.to_string_lossy());
+                let jbin = jh.join("bin");
+                let jsrv = jbin.join("server");
+                if jsrv.is_dir() {
+                    path_parts.push(jsrv.to_string_lossy().to_string());
+                }
+                if jbin.is_dir() {
+                    path_parts.push(jbin.to_string_lossy().to_string());
+                }
+            }
+            let orig_path = std::env::var("PATH").unwrap_or_default();
+            if !orig_path.contains(&path_parts[0]) {
+                sync_env_var("PATH", &format!("{};{orig_path}", path_parts.join(";")));
+            }
+            unsafe {
+                let mut wide: Vec<u16> = vlc_dir.to_string_lossy().encode_utf16().collect();
+                wide.push(0);
+                windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(wide.as_ptr());
+            }
+            crate::d3d11_spu_fix::install_for_vlc_dir(&vlc_dir);
+        }
+
+        #[cfg(not(windows))]
         if let Some(ref jh) = java_home {
             sync_env_var("JAVA_HOME", &jh.to_string_lossy());
-            let jbin = jh.join("bin");
-            let jsrv = jbin.join("server");
-            if jsrv.is_dir() {
-                path_parts.push(jsrv.to_string_lossy().to_string());
-            }
-            if jbin.is_dir() {
-                path_parts.push(jbin.to_string_lossy().to_string());
-            }
-        }
-        let orig_path = std::env::var("PATH").unwrap_or_default();
-        if !orig_path.contains(&path_parts[0]) {
-            sync_env_var("PATH", &format!("{};{orig_path}", path_parts.join(";")));
         }
 
-        unsafe {
-            let mut wide: Vec<u16> = vlc_dir.to_string_lossy().encode_utf16().collect();
-            wide.push(0);
-            windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(wide.as_ptr());
-        }
-
-        // 幂等安装 VLC D3D11 视口整数对齐补丁，彻底消除非整数缩放下多块拼接 IGS 菜单的 1px 镂空切割线
-        crate::d3d11_spu_fix::install_for_vlc_dir(&vlc_dir);
-
-        let dll_path = vlc_dir.join("libvlc.dll");
-        let lib = unsafe { Library::new(&dll_path) }
-            .map_err(|e| format!("加载 libvlc.dll 失败: {e}"))?;
+        #[cfg(windows)]
+        let lib = {
+            let dll_path = vlc_dir.join("libvlc.dll");
+            unsafe { Library::new(&dll_path) }.map_err(|e| format!("加载 libvlc.dll 失败: {e}"))?
+        };
+        #[cfg(not(windows))]
+        let lib = {
+            let so5 = vlc_dir.join("libvlc.so.5");
+            let so = vlc_dir.join("libvlc.so");
+            let path = if so5.is_file() { so5 } else { so };
+            unsafe { Library::new(&path) }
+                .or_else(|_| unsafe { Library::new("libvlc.so.5") })
+                .map_err(|e| format!("加载 libvlc.so 失败: {e}"))?
+        };
 
         macro_rules! load_sym {
             ($name:literal, $ty:ty) => {{
@@ -468,9 +581,6 @@ impl VlcEngine {
             format!("--bluray-region={region}"),
             "--no-osd".to_string(),
             "--no-snapshot-preview".to_string(),
-            opts.hw_decode.vlc_arg().to_string(),
-            "--vout=direct3d11".to_string(),
-            opts.hdr_output_mode.vlc_arg().to_string(),
             format!("--file-caching={file_cache}"),
             format!("--disc-caching={disc_cache}"),
             "--no-drop-late-frames".to_string(),
@@ -478,6 +588,21 @@ impl VlcEngine {
             "--mouse-hide-timeout=2500".to_string(),
             "--quiet".to_string(),
         ];
+
+        #[cfg(windows)]
+        {
+            args_str.push(opts.hw_decode.vlc_arg().to_string());
+            args_str.push("--vout=direct3d11".to_string());
+            args_str.push(opts.hdr_output_mode.vlc_arg().to_string());
+        }
+        #[cfg(not(windows))]
+        {
+            args_str.push("--avcodec-hw=none".to_string());
+            args_str.push("--vout=xcb_x11".to_string());
+        }
+        if opts.headless_audio_dummy {
+            args_str.push("--aout=dummy".to_string());
+        }
 
         let lang = opts.menu_language.trim();
         if !lang.is_empty() {
@@ -525,9 +650,15 @@ impl VlcEngine {
                 b"libvlc_media_player_release\0",
                 unsafe extern "C" fn(*mut c_void)
             ),
+            #[cfg(windows)]
             fn_mp_set_hwnd: load_sym!(
                 b"libvlc_media_player_set_hwnd\0",
                 unsafe extern "C" fn(*mut c_void, *mut c_void)
+            ),
+            #[cfg(not(windows))]
+            fn_mp_set_xwindow: load_sym!(
+                b"libvlc_media_player_set_xwindow\0",
+                unsafe extern "C" fn(*mut c_void, u32)
             ),
             fn_mp_play: load_sym!(
                 b"libvlc_media_player_play\0",
@@ -670,7 +801,14 @@ impl VlcEngine {
     }
 
     fn set_hwnd(&self, hwnd: isize) {
-        unsafe { (self.fn_mp_set_hwnd)(self.mp, hwnd as *mut c_void) }
+        #[cfg(windows)]
+        unsafe {
+            (self.fn_mp_set_hwnd)(self.mp, hwnd as *mut c_void);
+        }
+        #[cfg(not(windows))]
+        unsafe {
+            (self.fn_mp_set_xwindow)(self.mp, hwnd as u32);
+        }
     }
 
     fn open_mrl(&self, mrl: &str) -> Result<(), String> {
@@ -1295,7 +1433,9 @@ fn process_snapshot_async(
 
     let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
+    #[allow(unused_mut)]
     let mut copied = false;
+    #[cfg(feature = "gui")]
     if copy_clipboard {
         if let Ok(mut cb) = Clipboard::new() {
             if cb
@@ -1310,6 +1450,8 @@ fn process_snapshot_async(
             }
         }
     }
+    #[cfg(not(feature = "gui"))]
+    let _ = copy_clipboard;
 
     let thumb = image::imageops::thumbnail(&rgba, 320, 180);
     let (thumb_w, thumb_h) = thumb.dimensions();

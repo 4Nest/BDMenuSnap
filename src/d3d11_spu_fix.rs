@@ -13,17 +13,26 @@
 
 use crate::config::HdrToneMapAlgo;
 use crate::hdr_tonemap::{HdrSignalKind, HdrToneMapParams};
+#[cfg(all(windows, target_pointer_width = "64"))]
 use std::collections::{HashMap, HashSet};
+#[cfg(all(windows, target_pointer_width = "64"))]
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+#[cfg(all(windows, target_pointer_width = "64"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+#[cfg(all(windows, target_pointer_width = "64"))]
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(all(windows, target_pointer_width = "64"))]
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+#[cfg(all(windows, target_pointer_width = "64"))]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+#[cfg(all(windows, target_pointer_width = "64"))]
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualProtect, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
 };
+#[cfg(all(windows, target_pointer_width = "64"))]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Direct3D 11 `D3D11_VIEWPORT` 原生布局（24 字节）。
@@ -128,6 +137,19 @@ pub fn current_hdr_kind() -> HdrSignalKind {
     HdrSignalKind::from_u8(ACTIVE_HDR_KIND.load(Ordering::Relaxed))
 }
 
+/// 在非 D3D11 平台（如 Linux 无头 WebUI）允许根据 BDMV 元数据手动标记当前 HDR 信号类型。
+#[allow(dead_code)]
+pub fn set_detected_hdr_kind(kind: HdrSignalKind) {
+    let v = match kind {
+        HdrSignalKind::Sdr => 0,
+        HdrSignalKind::Hdr10Pq => 1,
+        HdrSignalKind::Hlg => 2,
+    };
+    if ACTIVE_HDR_KIND.swap(v, Ordering::Relaxed) != v {
+        HDR_PARAMS_VERSION.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// 切换原盘或停止播放时重置实时 HDR 信号探测状态。
 pub fn reset_hdr_signal() {
     let k_chg = ACTIVE_HDR_KIND.swap(0, Ordering::Relaxed) != 0;
@@ -139,11 +161,11 @@ pub fn reset_hdr_signal() {
 
 /// 进程内幂等安装补丁：在 `libvlc.dll` 启动前预加载并修补 `libdirect3d11_plugin.dll` 的 IAT。
 pub fn install_for_vlc_dir(vlc_dir: &Path) {
-    #[cfg(target_pointer_width = "64")]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     {
         imp::install_for_vlc_dir_x64(vlc_dir);
     }
-    #[cfg(not(target_pointer_width = "64"))]
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
     {
         let _ = vlc_dir;
     }
@@ -480,7 +502,7 @@ inline float4 bdms_spu_hdr_pipeline(float4 rgb_in) {
     Some(patched)
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(windows, target_pointer_width = "64"))]
 mod imp {
     use super::*;
 

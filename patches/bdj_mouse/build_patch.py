@@ -56,17 +56,24 @@ def main() -> None:
     patch_root = pathlib.Path(__file__).resolve().parent
     repo_root = patch_root.parent.parent
 
-    parser = argparse.ArgumentParser(description="Compile & patch libbluray 1.3.2 BD-J mouse support JARs")
+    parser = argparse.ArgumentParser(description="Compile & patch libbluray BD-J mouse support JARs")
     parser.add_argument("--vlc-dir", type=pathlib.Path, default=repo_root / "runtime" / "vlc")
+    parser.add_argument("--jar-dir", type=pathlib.Path, default=None, help="Override directory containing libbluray-j2se-*.jar (e.g. /usr/share/java)")
     parser.add_argument("--jre-dir", type=pathlib.Path, default=repo_root / "runtime" / "jre8")
     parser.add_argument("--javac", type=str, default=None)
     args = parser.parse_args()
 
     javac = find_javac(args.javac)
     jre8_rt = args.jre_dir / "lib" / "rt.jar"
-    access_dir = args.vlc_dir / "plugins" / "access"
-    jar_j2se = access_dir / "libbluray-j2se-1.3.2.jar"
-    jar_awt = access_dir / "libbluray-awt-j2se-1.3.2.jar"
+    if not jre8_rt.is_file() and (args.jre_dir / "jre" / "lib" / "rt.jar").is_file():
+        jre8_rt = args.jre_dir / "jre" / "lib" / "rt.jar"
+    access_dir = args.jar_dir if args.jar_dir else (args.vlc_dir / "plugins" / "access")
+    j2se_matches = sorted(access_dir.glob("libbluray-j2se-*.jar"))
+    awt_matches = sorted(access_dir.glob("libbluray-awt-j2se-*.jar"))
+    if not j2se_matches or not awt_matches:
+        raise FileNotFoundError(f"libbluray-j2se-*.jar / libbluray-awt-j2se-*.jar not found in {access_dir}")
+    jar_j2se = j2se_matches[0]
+    jar_awt = awt_matches[0]
     src_dir = patch_root / "src"
     out_dir = patch_root / "out"
     backup_dir = patch_root / "backup"

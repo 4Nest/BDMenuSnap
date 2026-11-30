@@ -1021,6 +1021,52 @@ fn build_file_disc(raw: &Path, force_iso_dvd: Option<bool>, anchor: Option<&Path
 }
 
 /// 自然排序键：将文本切分为字母/数字段，同时把 `①②③...` 映射为对应数字，保证 Vol.1~10 / DISC1~2 顺序正确。
+/// 自然排序比较（供目录浏览与多盘排序共用）。
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    natural_sort_key(a).cmp(&natural_sort_key(b))
+}
+
+/// 轻量 O(1) 判定给定目录是否直接包含单张 Blu-ray / DVD 原盘（不递归，供服务端目录树快速打标）。
+pub fn disc_kind_if_direct_disc(dir: &Path) -> Option<(String, bool)> {
+    let bdmv = dir.join("BDMV");
+    if bdmv.join("index.bdmv").is_file() || bdmv.join("INDEX.BDM").is_file() {
+        let has_jar = bdmv
+            .join("JAR")
+            .read_dir()
+            .ok()
+            .map(|mut rd| {
+                rd.any(|e| {
+                    e.ok()
+                        .and_then(|x| {
+                            x.path()
+                                .extension()
+                                .map(|ext| ext.eq_ignore_ascii_case("jar"))
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        // 快速检查 index.bdmv 前 8 字节是否 INDX0300 (UHD)
+        let is_uhd = fs::read(bdmv.join("index.bdmv"))
+            .ok()
+            .map(|b| b.len() >= 8 && &b[0..8] == b"INDX0300")
+            .unwrap_or(false);
+        let badge = if has_jar {
+            "BD · BD-J".to_string()
+        } else {
+            "BD · HDMV".to_string()
+        };
+        return Some((badge, is_uhd));
+    }
+    if dir.join("VIDEO_TS").join("VIDEO_TS.IFO").is_file()
+        || dir.join("DVD_VIDEO").join("VIDEO_TS").join("VIDEO_TS.IFO").is_file()
+        || dir.join("VIDEO_TS.IFO").is_file()
+    {
+        return Some(("DVD".to_string(), false));
+    }
+    None
+}
+
 fn natural_sort_key(s: &str) -> Vec<(u8, u64, String)> {
     let mut parts = Vec::new();
     let mut cur_str = String::new();

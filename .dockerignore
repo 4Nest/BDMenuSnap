@@ -1,0 +1,9 @@
+target/
+runtime/
+Shots/
+config.json
+*.exe
+*.log
+.git/
+patches/bdj_mouse/out/
+patches/bdj_mouse/backup/

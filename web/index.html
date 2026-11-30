@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BDMenuSnap WebUI</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png" />
+  <link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <!-- 登录遮罩（仅启用密码鉴权时显示） -->
+  <div id="login-overlay" class="modal-backdrop hidden">
+    <form id="login-form" class="modal-panel login-panel">
+      <div class="login-brand">
+        <img src="/assets/icon.png" alt="BDMenuSnap" class="brand-icon-lg" />
+        <h1>BDMenuSnap</h1>
+      </div>
+      <div class="field-row">
+        <input id="login-password" type="password" placeholder="输入访问密码" autocomplete="current-password" required />
+        <button type="submit" class="btn btn-primary">进入</button>
+      </div>
+      <div id="login-error" class="form-error hidden"></div>
+    </form>
+  </div>
+
+  <!-- 主工作台 -->
+  <div id="app-shell" class="app-shell">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <img src="/assets/icon.png" alt="" class="brand-icon" />
+        <button id="btn-open-browser" class="btn btn-ghost" title="浏览服务端目录 (Ctrl+O)">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>打开</span>
+        </button>
+        <span id="badge-kind" class="pill pill-kind hidden"></span>
+        <span id="badge-uhd" class="pill pill-uhd hidden">UHD</span>
+        <select id="disc-switcher" class="disc-select hidden" title="切换合集碟片"></select>
+      </div>
+
+      <div class="topbar-center">
+        <span id="disc-title" class="disc-title">未加载原盘</span>
+        <button id="btn-close-disc" class="btn-icon hidden" title="关闭当前原盘">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-export-igs" class="btn btn-ghost hidden" title="离线导出全部 HDMV 菜单页">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M12 3l9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5"/></svg>
+          <span>导出 IGS</span>
+        </button>
+        <button id="btn-capture" class="btn btn-primary" disabled title="智能截图 (F12)">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h3l2-2h6l2 2h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>
+          <span>截图</span>
+        </button>
+        <button id="btn-theme" class="btn-icon" title="切换暗色 / 亮色主题">
+          <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        </button>
+        <button id="btn-toggle-side" class="btn-icon active" title="展开 / 收起侧栏">
+          <svg viewBox="0 0 24 24" class="ico"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+        </button>
+        <button id="btn-logout" class="btn-icon hidden" title="退出登录">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 主体区：左侧舞台 + 右侧辅助栏 -->
+    <div class="workspace">
+      <main class="stage-column">
+        <!-- 视频交互舞台 -->
+        <div id="stage" class="stage">
+          <!-- 空态 -->
+          <div id="empty-state" class="empty-state">
+            <img src="/assets/icon.png" alt="" class="empty-logo" />
+            <h2>BDMenuSnap 远程原盘工作台</h2>
+            <div class="empty-actions">
+              <button id="btn-empty-browse" class="btn btn-primary">浏览服务端目录</button>
+            </div>
+            <form id="quick-open-form" class="quick-open">
+              <input id="quick-path-input" type="text" placeholder="或直接输入授权目录内的原盘 / ISO 路径后回车" />
+              <button type="submit" class="btn btn-ghost">打开</button>
+            </form>
+            <div id="engine-pill-empty" class="engine-status-line"></div>
+          </div>
+
+          <!-- 实时交互画布 -->
+          <div id="video-wrap" class="video-wrap hidden">
+            <img id="stage-frame" class="stage-frame" alt="Disc Output" draggable="false" />
+            <div id="offline-banner" class="offline-banner hidden">
+              <span id="offline-banner-text"></span>
+            </div>
+            <div id="loading-pill" class="loading-pill hidden">加载原盘画面中…</div>
+          </div>
+        </div>
+
+        <!-- 底部停靠控制栏 -->
+        <footer class="bottombar">
+          <!-- 行 1：时间轴 + 信号/分辨率 -->
+          <div class="timeline-row">
+            <span id="time-cur" class="mono-num">00:00</span>
+            <input id="seek-slider" type="range" min="0" max="1000" value="0" class="seek-slider" disabled />
+            <span id="time-len" class="mono-num">00:00</span>
+            <div class="timeline-right">
+              <span id="hdr-signal-tag" class="mono-tag hidden"></span>
+              <span id="res-tag" class="mono-num muted"></span>
+            </div>
+          </div>
+
+          <!-- 行 2：播控 + 虚拟遥控 + 轨道与 HDR -->
+          <div class="controls-row">
+            <div class="ctrl-group">
+              <button id="btn-play" class="btn-icon" title="播放 / 暂停 (Space)" disabled>
+                <svg id="ico-play" viewBox="0 0 24 24" class="ico"><polygon points="6,4 20,12 6,20" fill="currentColor" stroke="none"/></svg>
+                <svg id="ico-pause" viewBox="0 0 24 24" class="ico hidden"><rect x="6" y="4" width="4" height="16" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" fill="currentColor" stroke="none"/></svg>
+              </button>
+              <button data-cmd="seek_delta" data-val="-10000" class="btn-icon ctrl-need-disc" title="快退 10 秒 ([)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><path d="M11 17l-5-5 5-5M18 17l-5-5 5-5"/></svg>
+              </button>
+              <button data-cmd="seek_delta" data-val="10000" class="btn-icon ctrl-need-disc" title="快进 10 秒 (])" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><path d="M13 17l5-5-5-5M6 17l5-5-5-5"/></svg>
+              </button>
+              <button data-cmd="next_frame" class="btn-icon ctrl-need-disc" title="下一帧 (E)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><polygon points="5,5 15,12 5,19" fill="currentColor" stroke="none"/><path d="M18 5v14"/></svg>
+              </button>
+              <select id="sel-rate" class="mini-select ctrl-need-disc" title="播放倍速" disabled>
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+                <option value="8">8×</option>
+              </select>
+              <button id="btn-skip-intro" class="btn btn-ghost btn-sm ctrl-need-disc" title="静音极速跳过片头直达主菜单 (N)" disabled>跳过片头</button>
+            </div>
+
+            <div class="ctrl-sep"></div>
+
+            <!-- 菜单虚拟遥控器 -->
+            <div class="ctrl-group">
+              <button data-nav="left" class="btn-icon ctrl-need-disc" title="左 (←)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><path d="M15 6l-6 6 6 6"/></svg>
+              </button>
+              <button data-nav="up" class="btn-icon ctrl-need-disc" title="上 (↑)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><path d="M6 15l6-6 6 6"/></svg>
+              </button>
+              <button data-nav="activate" class="btn-icon ctrl-need-disc" title="确认 (Enter)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/></svg>
+              </button>
+              <button data-nav="down" class="btn-icon ctrl-need-disc" title="下 (↓)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <button data-nav="right" class="btn-icon ctrl-need-disc" title="右 (→)" disabled>
+                <svg viewBox="0 0 24 24" class="ico"><path d="M9 6l6 6-6 6"/></svg>
+              </button>
+              <button data-cmd="top_menu" class="btn btn-ghost btn-sm ctrl-need-disc" title="顶部主菜单 (M)" disabled>主菜单</button>
+              <button data-nav="popup" class="btn btn-ghost btn-sm ctrl-need-disc" title="正片弹窗菜单 (P)" disabled>弹窗</button>
+            </div>
+
+            <div class="ctrl-sep"></div>
+
+            <!-- 轨道、区码与 HDR -->
+            <div class="ctrl-group ctrl-scroll">
+              <select id="sel-title" class="mini-select ctrl-need-disc" title="标题" disabled><option>标题</option></select>
+              <select id="sel-chapter" class="mini-select ctrl-need-disc" title="章节" disabled><option>章节</option></select>
+              <select id="sel-audio" class="mini-select ctrl-need-disc" title="音轨" disabled><option>音轨</option></select>
+              <select id="sel-spu" class="mini-select ctrl-need-disc" title="字幕" disabled><option>字幕</option></select>
+              <select id="sel-region" class="mini-select" title="蓝光区域码">
+                <option value="A">A区</option>
+                <option value="B">B区</option>
+                <option value="C">C区</option>
+              </select>
+              <button id="btn-hdr-pop" class="btn btn-ghost btn-sm" title="HDR 亮度映射设置">
+                <span id="hdr-btn-label">HDR · BT.2390</span>
+              </button>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      <!-- 右侧可折叠辅助栏 -->
+      <aside id="side-panel" class="side-panel">
+        <div class="side-tabs">
+          <button class="side-tab active" data-tab="gallery">画廊 <span id="tab-shots-count" class="tab-cnt">0</span></button>
+          <button class="side-tab" data-tab="disc">原盘</button>
+          <button class="side-tab" data-tab="bdinfo">BDInfo</button>
+        </div>
+
+        <!-- Tab 1: 截图画廊 -->
+        <section id="pane-gallery" class="side-pane">
+          <div class="pane-toolbar">
+            <select id="sel-cap-mode" class="mini-select" title="截图模式">
+              <option value="smart">智能截图</option>
+              <option value="composite">始终含菜单</option>
+              <option value="native">仅原生帧</option>
+            </select>
+            <button id="btn-refresh-shots" class="btn btn-ghost btn-sm">刷新</button>
+          </div>
+          <div id="gallery-list" class="gallery-list"></div>
+        </section>
+
+        <!-- Tab 2: 原盘与 HDMV 离线导出 -->
+        <section id="pane-disc" class="side-pane hidden">
+          <div id="disc-info-box" class="side-section"></div>
+          <div id="collection-section" class="side-section hidden">
+            <div class="section-head">合集碟片</div>
+            <div id="collection-list" class="flat-list"></div>
+          </div>
+          <div id="igs-section" class="side-section hidden">
+            <div class="section-head">HDMV IGS 离线导出</div>
+            <div id="igs-list" class="flat-list"></div>
+            <label class="chk-row"><input id="chk-igs-hdr" type="checkbox" checked /> <span>4K HDR10 自动映射为 SDR</span></label>
+            <label class="chk-row"><input id="chk-igs-overlay" type="checkbox" /> <span>附带纯透明菜单覆盖层</span></label>
+            <button id="btn-run-igs" class="btn btn-primary full-w">开始离线导出</button>
+            <div id="igs-progress" class="progress-box hidden"></div>
+          </div>
+        </section>
+
+        <!-- Tab 3: BDInfo -->
+        <section id="pane-bdinfo" class="side-pane hidden">
+          <div class="pane-toolbar">
+            <select id="sel-bdinfo-pl" class="mini-select grow"></select>
+            <button id="btn-bdinfo-scan" class="btn btn-ghost btn-sm">扫描</button>
+          </div>
+          <div class="bdinfo-mode-bar">
+            <button class="chip active" data-bmode="summary">Quick Summary</button>
+            <button class="chip" data-bmode="full">完整报告</button>
+            <button class="chip" data-bmode="chapters">OGM 章节</button>
+            <button id="btn-bdinfo-copy" class="btn btn-ghost btn-sm ml-auto">复制</button>
+          </div>
+          <pre id="bdinfo-pre" class="bdinfo-pre">打开含 BDMV 的原盘后点击「扫描」即可生成 BDInfo。</pre>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 服务端目录浏览器弹窗 -->
+  <div id="browser-modal" class="modal-backdrop hidden">
+    <div class="modal-panel browser-panel">
+      <div class="modal-head">
+        <h3>选择服务端原盘或目录</h3>
+        <button id="btn-close-browser" class="btn-icon"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="browser-bar">
+        <div id="browser-roots" class="root-chips"></div>
+        <input id="browser-filter" type="text" placeholder="筛选目录或文件名…" class="filter-input" />
+      </div>
+      <div class="browser-path-row">
+        <button id="btn-browser-up" class="btn btn-ghost btn-sm" disabled>上一级</button>
+        <code id="browser-cur-path" class="cur-path"></code>
+        <button id="btn-browser-open-cur" class="btn btn-primary btn-sm">打开当前目录</button>
+      </div>
+      <div id="browser-list" class="browser-list"></div>
+    </div>
+  </div>
+
+  <!-- HDR 亮度映射浮层弹窗 -->
+  <div id="hdr-modal" class="modal-backdrop hidden">
+    <div class="modal-panel hdr-panel">
+      <div class="modal-head">
+        <h3>HDR 亮度映射</h3>
+        <button id="btn-close-hdr" class="btn-icon"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="hdr-body">
+        <div class="form-line">
+          <span class="form-lbl">映射算法</span>
+          <div id="hdr-algo-group" class="chip-group">
+            <button class="chip" data-algo="Bt2390">BT.2390</button>
+            <button class="chip" data-algo="Mobius">Mobius</button>
+            <button class="chip" data-algo="Aces">ACES</button>
+            <button class="chip" data-algo="Reinhard">Reinhard</button>
+            <button class="chip" data-algo="Hable">Hable</button>
+            <button class="chip" data-algo="Off">原生</button>
+          </div>
+        </div>
+        <div class="form-line">
+          <span class="form-lbl">目标亮度 <strong id="hdr-nits-val" class="mono-num">120 nits</strong></span>
+          <input id="hdr-nits-range" type="range" min="60" max="350" step="5" value="120" />
+        </div>
+        <div class="form-line">
+          <span class="form-lbl">源峰值基准 <strong id="hdr-peak-val" class="mono-num">1000 nits</strong></span>
+          <input id="hdr-peak-range" type="range" min="400" max="10000" step="100" value="1000" />
+        </div>
+        <label class="chk-row"><input id="hdr-spu-chk" type="checkbox" checked /> <span>4K 菜单按钮、章节图与字幕层同步映射 (PQ→SDR)</span></label>
+        <label class="chk-row"><input id="hdr-snap-chk" type="checkbox" checked /> <span>原生 4K 截图同步转为 SDR 色彩</span></label>
+        <div id="hdr-meta-foot" class="meta-foot mono-num"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 无损大图灯箱 -->
+  <div id="lightbox-modal" class="modal-backdrop lightbox-backdrop hidden">
+    <div class="lightbox-head">
+      <span id="lb-title" class="lb-title"></span>
+      <span id="lb-meta" class="mono-num muted"></span>
+      <div class="lb-actions">
+        <a id="lb-download" class="btn btn-ghost btn-sm" download>下载 PNG</a>
+        <button id="lb-prev" class="btn-icon" title="上一张 (←)"><svg viewBox="0 0 24 24" class="ico"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <button id="lb-next" class="btn-icon" title="下一张 (→)"><svg viewBox="0 0 24 24" class="ico"><path d="M9 6l6 6-6 6"/></svg></button>
+        <button id="lb-close" class="btn-icon" title="关闭 (Esc)"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+    </div>
+    <div id="lb-canvas" class="lb-canvas">
+      <img id="lb-img" alt="" />
+    </div>
+  </div>
+
+  <!-- 画面右键菜单 -->
+  <div id="ctx-menu" class="ctx-menu hidden">
+    <button data-ctx="cap-smart">智能截图 (F12)</button>
+    <button data-ctx="cap-composite">截取含菜单完整画面</button>
+    <button data-ctx="cap-native">仅截取原生视频帧</button>
+    <div class="ctx-sep"></div>
+    <button data-ctx="skip-intro">跳过片头 (N)</button>
+    <button data-ctx="top-menu">顶部主菜单 (M)</button>
+    <button data-ctx="popup">正片弹窗菜单 (P)</button>
+  </div>
+
+  <!-- Toast 轻提示 -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

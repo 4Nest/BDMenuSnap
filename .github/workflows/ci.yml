@@ -1,4 +1,4 @@
-name: Windows CI
+name: Cross-Platform CI
 
 on:
   push:
@@ -7,7 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  build-and-test:
+  windows:
+    name: Windows (Desktop GUI + WebUI)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,3 +24,21 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
+
+  linux:
+    name: Linux (Headless CLI + WebUI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (no GUI deps)
+        run: cargo test --locked --no-default-features --features web
+
+      - name: Build headless release binary
+        run: cargo build --release --locked --no-default-features --features web

@@ -9,13 +9,24 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[inline]
+fn configure_hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[inline]
 fn u16_be(b: &[u8], o: usize) -> u16 {
@@ -646,8 +657,8 @@ fn parse_ics(body: &[u8]) -> Option<(bool, Vec<IcsPage>)> {
 
 /// 探测背景 m2ts 是否采用 HDR10/HLG 及其总时长（秒）。
 fn probe_video_info(m2ts: &Path) -> (bool, f64) {
-    let out = Command::new("ffprobe")
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut cmd = Command::new("ffprobe");
+    let out = configure_hidden(&mut cmd)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .args([
@@ -717,7 +728,7 @@ fn mean_luma(img: &RgbaImage) -> f32 {
 
 fn run_ffmpeg_frame(m2ts: &Path, ss: &str, tmp: &Path, hdr_vf: Option<&str>) -> Option<RgbaImage> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    configure_hidden(&mut cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -743,8 +754,8 @@ fn run_ffmpeg_frame(m2ts: &Path, ss: &str, tmp: &Path, hdr_vf: Option<&str>) -> 
 pub fn ffmpeg_has_libplacebo() -> bool {
     static HAS_PL: OnceLock<bool> = OnceLock::new();
     *HAS_PL.get_or_init(|| {
-        Command::new("ffmpeg")
-            .creation_flags(CREATE_NO_WINDOW)
+        let mut cmd = Command::new("ffmpeg");
+        configure_hidden(&mut cmd)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .args(["-hide_banner", "-filters"])

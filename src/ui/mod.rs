@@ -339,6 +339,7 @@ impl DiscSnapApp {
             hw_decode: cfg.hw_decode,
             disc_caching_ms: cfg.disc_caching_ms,
             hdr_output_mode: cfg.hdr_output_mode,
+            headless_audio_dummy: false,
         }
     }
 
