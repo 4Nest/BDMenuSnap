@@ -311,6 +311,7 @@ pub struct VideoHost {
     actually_visible: bool,
     /// 同进程各视频窗口线程的 WH_GETMESSAGE 钩子表（自动覆盖主线程与 VLC 后台 vout 渲染子线程）
     thread_hooks: HashMap<u32, HHOOK>,
+    last_hook_scan: std::time::Instant,
 }
 
 impl VideoHost {
@@ -388,6 +389,7 @@ impl VideoHost {
                 modal_occluded: false,
                 actually_visible: false,
                 thread_hooks,
+                last_hook_scan: std::time::Instant::now() - std::time::Duration::from_secs(5),
             })
         }
     }
@@ -601,11 +603,15 @@ impl VideoHost {
         }
     }
 
-    /// 自动检测并挂载 VLC 动态创建的后台 vout 渲染子窗口线程钩子，确保点击画面后快捷键、滚轮与右键菜单 100% 灵敏生效。
+    /// 自动检测并挂载 VLC 动态创建的后台 vout 渲染子窗口线程钩子（500ms 节流避免每帧重复 EnumChildWindows）。
     pub fn ensure_child_hooks(&mut self) {
         if !self.disc_active || self.video_hwnd.is_null() {
             return;
         }
+        if self.last_hook_scan.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        self.last_hook_scan = std::time::Instant::now();
         unsafe {
             let main_tid = GetCurrentThreadId();
             let mut live_tids: Vec<u32> = vec![main_tid];

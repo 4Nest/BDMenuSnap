@@ -456,11 +456,14 @@ impl VlcEngine {
         sync_env_var("LIBBLURAY_CACHE_ROOT", &bdj_cache.to_string_lossy());
         sync_env_var("LIBBLURAY_PERSISTENT_ROOT", &bdj_storage.to_string_lossy());
         sync_env_var("LIBBLURAY_PERSISTENT_STORAGE", "1");
-        // 阻断 BD-J 嵌入式 JVM 发起外网 BD-Live / Analytics 探测，避免超时拖垮进菜单速度
+        // 阻断 BD-J 嵌入式 JVM 外网 BD-Live 探测，同时施加轻量堆、单线程 SerialGC/C1 JIT 与禁用冗余 Java2D GPU 管线约束：
+        // - BD-ROM 规范单盘 Java 堆上限仅 32~64MB，128MB 兼顾复杂商业 4K 菜单并消除大内存主机默认 1~2GB 预占；
+        // - -Dsun.java2d.d3d=false/-noddraw=true 避免 AWT 偷偷拉起冗余 D3D9 驱动上下文（BD-J 由 libbluray 软绘至内存缓冲）；
+        // - UseSerialGC + Min/MaxHeapFreeRatio 会在切盘/空闲时主动将多余堆页归还操作系统。
         if std::env::var("_JAVA_OPTIONS").unwrap_or_default().is_empty() {
             sync_env_var(
                 "_JAVA_OPTIONS",
-                "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1",
+                "-Xms8m -Xmx128m -XX:+UseSerialGC -XX:NewRatio=2 -XX:MaxMetaspaceSize=48m -XX:CompressedClassSpaceSize=32m -XX:ReservedCodeCacheSize=16m -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 -Xss384k -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35 -Dsun.java2d.d3d=false -Dsun.java2d.noddraw=true -Dsun.java2d.opengl=false -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1",
             );
         }
 
@@ -586,6 +589,11 @@ impl VlcEngine {
             format!("--disc-caching={disc_cache}"),
             "--no-drop-late-frames".to_string(),
             "--no-skip-frames".to_string(),
+            "--no-lua".to_string(),
+            "--no-stats".to_string(),
+            "--no-audio-time-stretch".to_string(),
+            // 限制 FFmpeg 帧并行解码线程上限，防止高核数 CPU 下 4K HEVC 多线程 DPB 帧缓冲暴增
+            "--avcodec-threads=3".to_string(),
             "--mouse-hide-timeout=2500".to_string(),
             "--quiet".to_string(),
         ];
@@ -1166,8 +1174,13 @@ impl VlcWorker {
                                             wake_ui();
                                         }
                                         VlcCmd::Stop => {
-                                            unsafe { (eng.fn_mp_stop)(eng.mp) };
+                                            unsafe {
+                                                (eng.fn_mp_stop)(eng.mp);
+                                                // 显式解除 media 绑定，立即释放 libbluray / demuxer / 帧缓冲占用
+                                                (eng.fn_mp_set_media)(eng.mp, std::ptr::null_mut());
+                                            }
                                             crate::d3d11_spu_fix::reset_hdr_signal();
+                                            trim_process_memory();
                                             has_media = false;
                                             local_snap = PlaybackSnapshot::default();
                                             if let Ok(mut g) = state_bg.lock() {
@@ -1411,6 +1424,8 @@ impl VlcWorker {
 
             let thumb = image::imageops::thumbnail(&img, 320, 180);
             let (thumb_w, thumb_h) = thumb.dimensions();
+            drop(img);
+            trim_process_memory();
             let _ = evt_clone.send(VlcEvent::SnapshotDone(SnapshotResult {
                 path,
                 width,
@@ -1491,6 +1506,35 @@ impl Drop for VlcWorker {
     }
 }
 
+/// 跨平台主动归还进程已释放的空闲堆页给操作系统（用于卸载原盘、4K 截图落盘后或 WebUI 空闲休眠）。
+pub fn trim_process_memory() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // 温和修剪未使用的物理工作集页（不破坏活跃缓冲，可显著降低空闲驻留内存）
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessWorkingSetSize(
+                h_process: *mut std::ffi::c_void,
+                min_size: usize,
+                max_size: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
 /// 异步单次 PNG 解码：按需执行原生 HDR→SDR 同源色调映射 + 写剪贴板 + 生成高清 320×180 缩略图。
 fn process_snapshot_async(
     path: PathBuf,
@@ -1546,6 +1590,8 @@ fn process_snapshot_async(
 
     let thumb = image::imageops::thumbnail(&rgba, 320, 180);
     let (thumb_w, thumb_h) = thumb.dimensions();
+    drop(rgba);
+    trim_process_memory();
 
     let _ = evt_tx.send(VlcEvent::SnapshotDone(SnapshotResult {
         path,

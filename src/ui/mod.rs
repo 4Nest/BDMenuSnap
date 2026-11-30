@@ -432,6 +432,8 @@ impl DiscSnapApp {
 
     pub fn close_modal(&mut self) {
         self.modal = ActiveModal::None;
+        // 立即释放灯箱 4K 无损原图纹理（单张可达 33~66MB 显存与内存），杜绝关闭灯箱后常驻泄漏
+        self.lightbox_cache = None;
         if self.draft_cfg.take().is_some() {
             // 若用户取消了设置弹窗，将实时预览过的 GPU HDR 参数回滚至当前生效配置
             Self::sync_hdr_params_to_gpu(&self.cfg);
@@ -507,6 +509,7 @@ impl DiscSnapApp {
             && !matches!(info.kind, crate::disc::DiscKind::VideoFile);
         self.last_bdj_mouse_hint = None;
         self.gallery.clear();
+        self.uploaded_shots.clear();
         self.lightbox_cache = None;
 
         // 快速索引该盘的 HDMV IGS 清单（毫秒级）
@@ -650,6 +653,8 @@ impl DiscSnapApp {
         self.bdinfo_err = None;
         self.bdinfo_selected_pl = 0;
         self.gallery.clear();
+        self.uploaded_shots.clear();
+        self.lightbox_cache = None;
         self.disc_opened_at = None;
         self.auto_skip_armed = false;
         self.last_bdj_mouse_hint = None;
@@ -657,6 +662,7 @@ impl DiscSnapApp {
         if let Some(ref mut h) = self.host {
             h.set_disc_active(false);
         }
+        crate::vlc::trim_process_memory();
         self.set_toast("已卸载当前原盘", false, 2);
     }
 
@@ -1137,8 +1143,8 @@ impl DiscSnapApp {
         } else {
             self.gallery.push(shot);
         }
-        if self.gallery.len() > 80 {
-            self.gallery.truncate(80);
+        if self.gallery.len() > 40 {
+            self.gallery.truncate(40);
         }
     }
 
@@ -2505,7 +2511,21 @@ impl eframe::App for DiscSnapApp {
         crate::tooltip::begin_frame();
         self.poll_async(ctx);
         self.handle_shortcuts(ctx);
-        ctx.request_repaint_after(Duration::from_millis(if self.intro_skip.active { 90 } else { 200 }));
+        // 智能自适应重绘节拍：空闲欢迎页/暂停态降至 1Hz（近 0% CPU），播放态 4Hz，快进跳片头 11Hz
+        let has_active_task = self.export_task.is_some()
+            || !self.uploading_shots.is_empty()
+            || self.bdinfo_loading
+            || self.toast.is_some();
+        let repaint_ms = if self.intro_skip.active {
+            90
+        } else if self.active_disc().is_some() && (self.snap.playing || has_active_task) {
+            240
+        } else if has_active_task {
+            250
+        } else {
+            1000
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         // 确保 Airspace 模态协调与 VLC 渲染子线程输入 Hook 每帧一致
         let modal_open = self.modal != ActiveModal::None;

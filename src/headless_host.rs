@@ -36,9 +36,14 @@ impl HeadlessHost {
         self.inner.window_handle()
     }
 
-    /// 抓取当前宿主窗口内完整合成画面（含视频与 BD-J / HDMV / DVD 菜单层，供 WebUI 轻量预览）。
-    pub fn capture_rgba(&self) -> Option<CapturedFrame> {
-        self.inner.capture_rgba()
+    /// 抓取当前宿主窗口内完整合成画面并写入调用方复用的 RGBA8 缓冲（零每帧大块堆分配）。
+    pub fn capture_rgba_into(&self, dst: &mut Vec<u8>) -> Option<(u32, u32)> {
+        self.inner.capture_rgba_into(dst)
+    }
+
+    /// 休眠或卸载原盘时释放预览抓帧持有的临时平台位图资源。
+    pub fn release_preview_cache(&self) {
+        self.inner.release_preview_cache();
     }
 
     /// 按片源原始分辨率抓取完整合成无损画面（含视频与全部菜单/字幕图层）：
@@ -68,7 +73,7 @@ impl HeadlessHost {
 mod win_imp {
     use super::CapturedFrame;
     use std::ffi::c_void;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -94,9 +99,56 @@ mod win_imp {
     const PW_RENDERFULLCONTENT: u32 = 2;
     const MK_LBUTTON: usize = 0x0001;
 
+    /// 复用的 GDI 内存位图缓冲，避免 WebUI 预览每秒十余次创建/销毁内核 HBITMAP。
+    struct GdiScratch {
+        hdc_m: isize,
+        hbmp: isize,
+        old_obj: isize,
+        w: u32,
+        h: u32,
+    }
+
+    impl GdiScratch {
+        const fn empty() -> Self {
+            Self {
+                hdc_m: 0,
+                hbmp: 0,
+                old_obj: 0,
+                w: 0,
+                h: 0,
+            }
+        }
+
+        unsafe fn clear(&mut self) {
+            if self.hdc_m != 0 {
+                if self.old_obj != 0 {
+                    SelectObject(self.hdc_m as *mut c_void, self.old_obj as *mut c_void);
+                    self.old_obj = 0;
+                }
+                if self.hbmp != 0 {
+                    DeleteObject(self.hbmp as *mut c_void);
+                    self.hbmp = 0;
+                }
+                DeleteDC(self.hdc_m as *mut c_void);
+                self.hdc_m = 0;
+            }
+            self.w = 0;
+            self.h = 0;
+        }
+    }
+
+    impl Drop for GdiScratch {
+        fn drop(&mut self) {
+            unsafe {
+                self.clear();
+            }
+        }
+    }
+
     pub struct WinHeadless {
         hwnd: isize,
         thread: Option<JoinHandle<()>>,
+        gdi: Mutex<GdiScratch>,
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -173,6 +225,7 @@ mod win_imp {
             Ok(Self {
                 hwnd,
                 thread: Some(thread),
+                gdi: Mutex::new(GdiScratch::empty()),
             })
         }
 
@@ -220,7 +273,15 @@ mod win_imp {
             search.best
         }
 
-        pub fn capture_rgba(&self) -> Option<CapturedFrame> {
+        pub fn release_preview_cache(&self) {
+            if let Ok(mut g) = self.gdi.lock() {
+                unsafe {
+                    g.clear();
+                }
+            }
+        }
+
+        pub fn capture_rgba_into(&self, dst: &mut Vec<u8>) -> Option<(u32, u32)> {
             let target = self.find_vlc_child();
             if target.is_null() {
                 return None;
@@ -239,19 +300,35 @@ mod win_imp {
                 if hdc_w.is_null() {
                     return None;
                 }
-                let hdc_m = CreateCompatibleDC(hdc_w);
-                if hdc_m.is_null() {
-                    ReleaseDC(target, hdc_w);
-                    return None;
+                let mut g = match self.gdi.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        ReleaseDC(target, hdc_w);
+                        return None;
+                    }
+                };
+                if g.hdc_m == 0 || g.hbmp == 0 || g.w != w || g.h != h {
+                    g.clear();
+                    let hdc_m = CreateCompatibleDC(hdc_w);
+                    if hdc_m.is_null() {
+                        ReleaseDC(target, hdc_w);
+                        return None;
+                    }
+                    let hbmp = CreateCompatibleBitmap(hdc_w, w as i32, h as i32);
+                    if hbmp.is_null() {
+                        DeleteDC(hdc_m);
+                        ReleaseDC(target, hdc_w);
+                        return None;
+                    }
+                    let old = SelectObject(hdc_m, hbmp);
+                    g.hdc_m = hdc_m as isize;
+                    g.hbmp = hbmp as isize;
+                    g.old_obj = old as isize;
+                    g.w = w;
+                    g.h = h;
                 }
-                let hbmp = CreateCompatibleBitmap(hdc_w, w as i32, h as i32);
-                if hbmp.is_null() {
-                    DeleteDC(hdc_m);
-                    ReleaseDC(target, hdc_w);
-                    return None;
-                }
-                let old = SelectObject(hdc_m, hbmp);
-                let ok = PrintWindow(target, hdc_m, PW_RENDERFULLCONTENT) != 0;
+
+                let ok = PrintWindow(target, g.hdc_m as *mut c_void, PW_RENDERFULLCONTENT) != 0;
 
                 let mut bmi: BITMAPINFO = std::mem::zeroed();
                 bmi.bmiHeader = BITMAPINFOHEADER {
@@ -267,40 +344,43 @@ mod win_imp {
                     biClrUsed: 0,
                     biClrImportant: 0,
                 };
-                let mut buf = vec![0u8; (w * h * 4) as usize];
+                let need = (w as usize) * (h as usize) * 4;
+                dst.resize(need, 0);
                 let lines = if ok {
                     GetDIBits(
-                        hdc_m,
-                        hbmp,
+                        g.hdc_m as *mut c_void,
+                        g.hbmp as *mut c_void,
                         0,
                         h,
-                        buf.as_mut_ptr() as *mut c_void,
+                        dst.as_mut_ptr() as *mut c_void,
                         &mut bmi,
                         DIB_RGB_COLORS,
                     )
                 } else {
                     0
                 };
-
-                SelectObject(hdc_m, old);
-                DeleteObject(hbmp);
-                DeleteDC(hdc_m);
                 ReleaseDC(target, hdc_w);
 
                 if lines <= 0 {
                     return None;
                 }
                 // BGRA -> RGBA（不透明 Alpha）
-                for px in buf.chunks_exact_mut(4) {
+                for px in dst.chunks_exact_mut(4) {
                     px.swap(0, 2);
                     px[3] = 255;
                 }
-                Some(CapturedFrame {
-                    width: w,
-                    height: h,
-                    rgba: buf,
-                })
+                Some((w, h))
             }
+        }
+
+        pub fn capture_rgba(&self) -> Option<CapturedFrame> {
+            let mut rgba = Vec::new();
+            let (width, height) = self.capture_rgba_into(&mut rgba)?;
+            Some(CapturedFrame {
+                width,
+                height,
+                rgba,
+            })
         }
 
         pub fn capture_native_rgba(&self, video_size: (u32, u32)) -> Option<CapturedFrame> {
@@ -690,9 +770,11 @@ mod x11_imp {
             self.win_id
         }
 
-        pub fn capture_rgba(&self) -> Option<CapturedFrame> {
+        pub fn release_preview_cache(&self) {}
+
+        pub fn capture_rgba_into(&self, dst: &mut Vec<u8>) -> Option<(u32, u32)> {
             let st = self.state.lock().ok()?;
-            Self::grab_x11_image(&st, st.width, st.height)
+            Self::grab_x11_image_into(&st, st.width, st.height, dst)
         }
 
         pub fn capture_native_rgba(&self, video_size: (u32, u32)) -> Option<CapturedFrame> {
@@ -717,7 +799,8 @@ mod x11_imp {
                 thread::sleep(Duration::from_millis(320));
             }
 
-            let captured = Self::grab_x11_image(&st, tw, th);
+            let mut rgba = Vec::new();
+            let dims = Self::grab_x11_image_into(&st, tw, th, &mut rgba);
 
             if resized {
                 unsafe {
@@ -727,10 +810,19 @@ mod x11_imp {
                 st.width = orig_w;
                 st.height = orig_h;
             }
-            captured
+            dims.map(|(width, height)| CapturedFrame {
+                width,
+                height,
+                rgba,
+            })
         }
 
-        fn grab_x11_image(st: &X11State, w_req: u32, h_req: u32) -> Option<CapturedFrame> {
+        fn grab_x11_image_into(
+            st: &X11State,
+            w_req: u32,
+            h_req: u32,
+            rgba: &mut Vec<u8>,
+        ) -> Option<(u32, u32)> {
             unsafe {
                 let img = (st.fn_get_image)(
                     st.dpy,
@@ -750,7 +842,8 @@ mod x11_imp {
                 let h = im.height.max(0) as u32;
                 let bpp = (im.bits_per_pixel / 8).max(1) as usize;
                 let stride = im.bytes_per_line.max(0) as usize;
-                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                let need = (w * h * 4) as usize;
+                rgba.resize(need, 0);
 
                 if !im.data.is_null() && bpp >= 3 && stride >= (w as usize) * bpp {
                     let r_shift = im.red_mask.trailing_zeros();
@@ -779,11 +872,7 @@ mod x11_imp {
                 if let Some(destroy) = im.funcs.destroy_image {
                     destroy(img);
                 }
-                Some(CapturedFrame {
-                    width: w,
-                    height: h,
-                    rgba,
-                })
+                Some((w, h))
             }
         }
 

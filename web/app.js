@@ -1091,9 +1091,14 @@
     await refreshShots();
     startFrameLoop();
     if (!pollHandle) {
-      pollHandle = setInterval(pollStateOnce, 650);
+      pollHandle = setInterval(() => {
+        if (!document.hidden) pollStateOnce();
+      }, 1000);
     }
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && pollHandle) pollStateOnce();
+  });
 
   (async function init() {
     try {

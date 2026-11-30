@@ -52,7 +52,8 @@ ENV BDMS_LISTEN="0.0.0.0:8787" \
     BDMS_ROOTS="/media" \
     BDMS_SHOTS_DIR="/shots" \
     BDMS_REGION="A" \
-    JAVA_HOME="/usr/lib/jvm/java-8-openjdk-amd64"
+    JAVA_HOME="/usr/lib/jvm/java-8-openjdk-amd64" \
+    _JAVA_OPTIONS="-Xms8m -Xmx128m -XX:+UseSerialGC -XX:NewRatio=2 -XX:MaxMetaspaceSize=48m -XX:CompressedClassSpaceSize=32m -XX:ReservedCodeCacheSize=16m -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 -Xss384k -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35 -Dsun.java2d.d3d=false -Dsun.java2d.noddraw=true -Dsun.java2d.opengl=false -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1"
 
 EXPOSE 8787
 VOLUME ["/media", "/shots"]
