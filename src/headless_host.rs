@@ -22,8 +22,8 @@ pub struct HeadlessHost {
 
 impl HeadlessHost {
     pub fn create(width: u32, height: u32) -> Result<Self, String> {
-        let w = width.clamp(640, 1920);
-        let h = height.clamp(360, 1080);
+        let w = width.clamp(640, 3840);
+        let h = height.clamp(360, 2160);
         #[cfg(windows)]
         let inner = win_imp::WinHeadless::create(w, h)?;
         #[cfg(not(windows))]
@@ -36,9 +36,16 @@ impl HeadlessHost {
         self.inner.window_handle()
     }
 
-    /// 抓取当前宿主窗口内完整合成画面（含视频与 BD-J / HDMV / DVD 菜单层）。
+    /// 抓取当前宿主窗口内完整合成画面（含视频与 BD-J / HDMV / DVD 菜单层，供 WebUI 轻量预览）。
     pub fn capture_rgba(&self) -> Option<CapturedFrame> {
         self.inner.capture_rgba()
+    }
+
+    /// 按片源原始分辨率抓取完整合成无损画面（含视频与全部菜单/字幕图层）：
+    /// - Windows：直通 D3D11 GPU 离屏按原始分辨率渲染回读（不改动窗口、含 4K HDR10 与 SPU 映射）；
+    /// - Linux：在 4K Xvfb 虚拟根屏内临时将 X11 宿主窗切换至片源原始分辨率抓图后瞬时恢复轻量预览尺寸。
+    pub fn capture_native_rgba(&self, video_size: (u32, u32)) -> Option<CapturedFrame> {
+        self.inner.capture_native_rgba(video_size)
     }
 
     /// 按归一化 `[0, 1]` 坐标透传鼠标悬停事件。
@@ -296,6 +303,20 @@ mod win_imp {
             }
         }
 
+        pub fn capture_native_rgba(&self, video_size: (u32, u32)) -> Option<CapturedFrame> {
+            if let Ok(frame) = crate::d3d11_spu_fix::capture_d3d11_native_rgba(
+                video_size,
+                Duration::from_millis(900),
+            ) {
+                return Some(CapturedFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: frame.rgba,
+                });
+            }
+            self.capture_rgba()
+        }
+
         fn map_client_xy(&self, target: HWND, nx: f32, ny: f32) -> (i32, i32) {
             unsafe {
                 let mut rc: RECT = std::mem::zeroed();
@@ -408,7 +429,9 @@ mod x11_imp {
 
         fn_close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
         fn_destroy_window: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
+        fn_resize_window: unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint) -> c_int,
         fn_flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+        fn_sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
         fn_get_image: unsafe extern "C" fn(
             *mut c_void,
             c_ulong,
@@ -454,12 +477,14 @@ mod x11_imp {
                 continue;
             }
             let disp = format!(":{num}");
+            let screen_w = width.max(3840);
+            let screen_h = height.max(2160);
             let child = Command::new("Xvfb")
                 .args([
                     &disp,
                     "-screen",
                     "0",
-                    &format!("{width}x{height}x24"),
+                    &format!("{screen_w}x{screen_h}x24"),
                     "-ac",
                     "-nolisten",
                     "tcp",
@@ -558,6 +583,11 @@ mod x11_imp {
                 b"XDestroyWindow\0",
                 unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int
             );
+            let fn_resize_window = sym!(
+                x11,
+                b"XResizeWindow\0",
+                unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint) -> c_int
+            );
             let fn_get_image = sym!(
                 x11,
                 b"XGetImage\0",
@@ -641,7 +671,9 @@ mod x11_imp {
                 xvfb,
                 fn_close_display,
                 fn_destroy_window,
+                fn_resize_window,
                 fn_flush,
+                fn_sync,
                 fn_get_image,
                 fn_warp_pointer,
                 fn_xtest_motion,
@@ -660,14 +692,53 @@ mod x11_imp {
 
         pub fn capture_rgba(&self) -> Option<CapturedFrame> {
             let st = self.state.lock().ok()?;
+            Self::grab_x11_image(&st, st.width, st.height)
+        }
+
+        pub fn capture_native_rgba(&self, video_size: (u32, u32)) -> Option<CapturedFrame> {
+            let mut st = self.state.lock().ok()?;
+            let orig_w = st.width;
+            let orig_h = st.height;
+            let (tw, th) = if video_size.0 >= 16 && video_size.1 >= 16 {
+                (video_size.0.clamp(320, 3840), video_size.1.clamp(180, 2160))
+            } else {
+                (orig_w, orig_h)
+            };
+
+            let resized = tw != orig_w || th != orig_h;
+            if resized {
+                unsafe {
+                    (st.fn_resize_window)(st.dpy, st.win, tw, th);
+                    (st.fn_sync)(st.dpy, 0);
+                }
+                st.width = tw;
+                st.height = th;
+                // 等待 VLC xcb_x11 在原始分辨率窗口完成至少 2 帧重绘
+                thread::sleep(Duration::from_millis(320));
+            }
+
+            let captured = Self::grab_x11_image(&st, tw, th);
+
+            if resized {
+                unsafe {
+                    (st.fn_resize_window)(st.dpy, st.win, orig_w, orig_h);
+                    (st.fn_sync)(st.dpy, 0);
+                }
+                st.width = orig_w;
+                st.height = orig_h;
+            }
+            captured
+        }
+
+        fn grab_x11_image(st: &X11State, w_req: u32, h_req: u32) -> Option<CapturedFrame> {
             unsafe {
                 let img = (st.fn_get_image)(
                     st.dpy,
                     st.win,
                     0,
                     0,
-                    st.width,
-                    st.height,
+                    w_req,
+                    h_req,
                     ALL_PLANES,
                     ZPIXMAP,
                 );

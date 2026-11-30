@@ -490,6 +490,24 @@
     sendCmd("seek_pos", Number(seekSlider.value) / 1000);
   };
 
+  async function copyText(text) {
+    if (!text) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    }
+  }
+
   // ---- 截图与画廊 ----
   async function doCapture(forceMode) {
     const mode = forceMode || $("sel-cap-mode").value || "smart";
@@ -499,7 +517,14 @@
         method: "POST",
         body: JSON.stringify({ mode }),
       });
-      showToast(`已保存 ${item.width}×${item.height} (${item.size_label})`);
+      if (item.uploaded && item.uploaded.formatted) {
+        const copied = await copyText(item.uploaded.formatted);
+        showToast(
+          `已保存 ${item.width}×${item.height} · 已自动上传${copied ? "并复制外链" : ""}`
+        );
+      } else {
+        showToast(`已保存 ${item.width}×${item.height} (${item.size_label})`);
+      }
       await refreshShots();
     } catch (err) {
       showToast(err.message, true);
@@ -509,6 +534,63 @@
   }
   $("btn-capture").onclick = () => doCapture();
   $("btn-refresh-shots").onclick = () => refreshShots();
+
+  async function uploadSingleShot(shot, force = false) {
+    if (!force && shot.uploaded && shot.uploaded.formatted) {
+      const ok = await copyText(shot.uploaded.formatted);
+      showToast(ok ? "已复制图床链接" : shot.uploaded.direct_url);
+      return shot.uploaded;
+    }
+    showToast(`正在上传 ${shot.name} 至图床…`);
+    try {
+      const u = await api("/api/shots/upload", {
+        method: "POST",
+        body: JSON.stringify({ rel_path: shot.rel_path, force }),
+      });
+      shot.uploaded = u;
+      $("gallery-list").dataset.key = "";
+      renderGallery();
+      if (state.lightboxIdx >= 0 && state.shots[state.lightboxIdx]?.rel_path === shot.rel_path) {
+        updateLightboxUploadBtn(shot);
+      }
+      const copied = await copyText(u.formatted || u.direct_url);
+      showToast(copied ? "图床上传成功 · 已复制链接" : `上传成功: ${u.direct_url}`);
+      return u;
+    } catch (err) {
+      showToast(err.message, true, 4500);
+      return null;
+    }
+  }
+
+  $("btn-upload-all").onclick = async () => {
+    if (!state.shots.length) {
+      showToast("画廊暂无截图可上传", true);
+      return;
+    }
+    const btn = $("btn-upload-all");
+    btn.disabled = true;
+    btn.textContent = "上传中…";
+    try {
+      const res = await api("/api/shots/upload-batch", {
+        method: "POST",
+        body: JSON.stringify({ rel_paths: state.shots.map((s) => s.rel_path) }),
+      });
+      await refreshShots();
+      if (res.joined_text) {
+        await copyText(res.joined_text);
+      }
+      if (res.err_count === 0) {
+        showToast(`批量上传完成 (${res.ok_count} 张) · 已复制全部链接`);
+      } else {
+        showToast(`上传完成：成功 ${res.ok_count}、失败 ${res.err_count}`, true, 4500);
+      }
+    } catch (err) {
+      showToast(err.message, true, 4500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "全部上传";
+    }
+  };
 
   async function refreshShots() {
     try {
@@ -526,7 +608,9 @@
 
   function renderGallery() {
     const box = $("gallery-list");
-    const key = state.shots.map((s) => `${s.rel_path}:${s.file_bytes}`).join("|");
+    const key = state.shots
+      .map((s) => `${s.rel_path}:${s.file_bytes}:${s.uploaded?.direct_url || ""}`)
+      .join("|");
     if (box.dataset.key === key) return;
     box.dataset.key = key;
     if (!state.shots.length) {
@@ -537,6 +621,13 @@
     state.shots.forEach((s, idx) => {
       const card = document.createElement("div");
       card.className = "shot-card";
+      const hasUp = !!(s.uploaded && s.uploaded.direct_url);
+      const upIcon = hasUp
+        ? `<svg viewBox="0 0 24 24" class="ico"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`
+        : `<svg viewBox="0 0 24 24" class="ico"><path d="M7 18a4.5 4.5 0 0 1-.8-8.9A5.5 5.5 0 0 1 17 8.5a4 4 0 0 1 1 7.8"/><path d="M12 20v-8m-3 3 3-3 3 3"/></svg>`;
+      const upTitle = hasUp
+        ? `已上传 · 点击复制外链 (Shift+点击重传)\n${s.uploaded.direct_url}`
+        : "一键上传至图床并复制链接";
       card.innerHTML = `
         <div class="shot-thumb-wrap"><img src="${shotUrl(s.rel_path)}" alt="${s.name}" /></div>
         <div class="shot-foot">
@@ -545,6 +636,7 @@
             <span class="shot-sub mono-num">${s.width}×${s.height} · ${s.size_label} · ${s.time_label}</span>
           </div>
           <div class="shot-acts">
+            <button class="btn-icon btn-up-shot ${hasUp ? "uploaded" : ""}" title="${upTitle}">${upIcon}</button>
             <a class="btn-icon" href="${shotUrl(s.rel_path, true)}" download="${s.name}" title="下载原图">
               <svg viewBox="0 0 24 24" class="ico"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg>
             </a>
@@ -555,6 +647,10 @@
         </div>
       `;
       card.querySelector(".shot-thumb-wrap").onclick = () => openLightbox(idx);
+      card.querySelector(".btn-up-shot").onclick = (ev) => {
+        ev.stopPropagation();
+        uploadSingleShot(s, !!ev.shiftKey);
+      };
       card.querySelector(".btn-del-shot").onclick = async () => {
         try {
           await api(shotUrl(s.rel_path), { method: "DELETE" });
@@ -568,6 +664,19 @@
   }
 
   // ---- 灯箱 ----
+  function updateLightboxUploadBtn(s) {
+    const btn = $("lb-upload");
+    if (s && s.uploaded && s.uploaded.direct_url) {
+      btn.textContent = "复制外链";
+      btn.classList.add("active");
+      btn.title = `已上传 · 点击复制 (Shift+点击重传)\n${s.uploaded.direct_url}`;
+    } else {
+      btn.textContent = "上传图床";
+      btn.classList.remove("active");
+      btn.title = "一键上传至图床并复制外链";
+    }
+  }
+
   function openLightbox(idx) {
     if (idx < 0 || idx >= state.shots.length) return;
     state.lightboxIdx = idx;
@@ -577,11 +686,16 @@
     $("lb-meta").textContent = `${s.width}×${s.height} · ${s.size_label} · ${idx + 1}/${state.shots.length}`;
     $("lb-download").href = shotUrl(s.rel_path, true);
     $("lb-download").download = s.name;
+    updateLightboxUploadBtn(s);
     const img = $("lb-img");
     img.src = shotUrl(s.rel_path);
     img.style.transform = "scale(1)";
     $("lightbox-modal").classList.remove("hidden");
   }
+  $("lb-upload").onclick = (ev) => {
+    const s = state.shots[state.lightboxIdx];
+    if (s) uploadSingleShot(s, !!ev.shiftKey);
+  };
   function closeLightbox() { $("lightbox-modal").classList.add("hidden"); state.lightboxIdx = -1; }
   $("lb-close").onclick = closeLightbox;
   $("lb-prev").onclick = () => openLightbox((state.lightboxIdx - 1 + state.shots.length) % state.shots.length);
@@ -754,6 +868,80 @@
   $("hdr-spu-chk").onchange = (e) => patchHdr({ spu_tonemap: e.target.checked });
   $("hdr-snap-chk").onchange = (e) => patchHdr({ snapshot_tonemap: e.target.checked });
 
+  // ---- 图床上传配置弹窗 ----
+  let ihProvider = "Pixhost";
+  let ihFormat = "BbcodeThumb";
+
+  function refreshImgHostVisibility() {
+    document.querySelectorAll("#ih-provider-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.prov === ihProvider);
+    });
+    document.querySelectorAll("#ih-format-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.fmt === ihFormat);
+    });
+    const needEp = ["Chevereto", "Lsky", "Custom"].includes(ihProvider);
+    const needKey = ["Imgbb", "Ptpimg", "Chevereto", "Lsky", "Custom"].includes(ihProvider);
+    $("ih-row-endpoint").classList.toggle("hidden", !needEp);
+    $("ih-row-key").classList.toggle("hidden", !needKey);
+    $("ih-row-custom").classList.toggle("hidden", ihProvider !== "Custom");
+  }
+
+  async function openImgHostModal() {
+    try {
+      const cfg = await api("/api/image-host");
+      ihProvider = cfg.provider || "Pixhost";
+      ihFormat = cfg.link_format || "BbcodeThumb";
+      $("ih-endpoint").value = cfg.endpoint || "";
+      $("ih-apikey").value = "";
+      $("ih-key-status").textContent = cfg.api_key_set ? "(已配置)" : "";
+      $("ih-field").value = cfg.field_name || "file";
+      $("ih-header").value = cfg.custom_header || "";
+      $("ih-jpath").value = cfg.json_path || "";
+      $("ih-proxy").value = cfg.proxy || "";
+      $("ih-auto-chk").checked = !!cfg.auto_upload;
+      refreshImgHostVisibility();
+      $("imghost-modal").classList.remove("hidden");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  $("btn-imghost-pop").onclick = openImgHostModal;
+  $("btn-close-imghost").onclick = () => $("imghost-modal").classList.add("hidden");
+  document.querySelectorAll("#ih-provider-group .chip").forEach((c) => {
+    c.onclick = () => {
+      ihProvider = c.dataset.prov;
+      refreshImgHostVisibility();
+    };
+  });
+  document.querySelectorAll("#ih-format-group .chip").forEach((c) => {
+    c.onclick = () => {
+      ihFormat = c.dataset.fmt;
+      refreshImgHostVisibility();
+    };
+  });
+  $("btn-save-imghost").onclick = async () => {
+    try {
+      const payload = {
+        provider: ihProvider,
+        endpoint: $("ih-endpoint").value.trim(),
+        field_name: $("ih-field").value.trim() || "file",
+        custom_header: $("ih-header").value.trim(),
+        json_path: $("ih-jpath").value.trim(),
+        proxy: $("ih-proxy").value.trim(),
+        link_format: ihFormat,
+        auto_upload: $("ih-auto-chk").checked,
+      };
+      const k = $("ih-apikey").value.trim();
+      if (k) payload.api_key = k;
+      await api("/api/image-host", { method: "POST", body: JSON.stringify(payload) });
+      $("imghost-modal").classList.add("hidden");
+      showToast("图床配置已保存");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+
   // ---- HDMV 离线导出 ----
   async function triggerIgsExport() {
     const clips = Array.from(document.querySelectorAll(".igs-clip-chk:checked")).map((c) => c.value);
@@ -864,6 +1052,7 @@
       if (!$("lightbox-modal").classList.contains("hidden")) closeLightbox();
       else if (!$("browser-modal").classList.contains("hidden")) $("browser-modal").classList.add("hidden");
       else if (!$("hdr-modal").classList.contains("hidden")) $("hdr-modal").classList.add("hidden");
+      else if (!$("imghost-modal").classList.contains("hidden")) $("imghost-modal").classList.add("hidden");
       else hideCtxMenu();
       return;
     }

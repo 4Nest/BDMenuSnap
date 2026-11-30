@@ -218,6 +218,112 @@ impl HdrOutputMode {
     }
 }
 
+/// 截图一键上传图床服务商。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageHostProvider {
+    /// Pixhost：免 API Key 开箱即用，PT 发种常用（支持缩略图 BBCode 与直链推导）
+    Pixhost,
+    /// ImgBB：支持直链、展示页与缩略图（需 API Key）
+    Imgbb,
+    /// PTPImg：PT 圈首选原图图床（需 API Key）
+    Ptpimg,
+    /// Chevereto v3/v4 兼容图床（需接口 URL + API Key）
+    Chevereto,
+    /// Lsky Pro 兰空图床（需接口 URL + Bearer Token）
+    Lsky,
+    /// 自定义通用 HTTP Multipart 图床接口
+    Custom,
+}
+
+impl Default for ImageHostProvider {
+    fn default() -> Self {
+        Self::Pixhost
+    }
+}
+
+impl ImageHostProvider {
+    pub const ALL: [Self; 6] = [
+        Self::Pixhost,
+        Self::Imgbb,
+        Self::Ptpimg,
+        Self::Chevereto,
+        Self::Lsky,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pixhost => "Pixhost (免Key)",
+            Self::Imgbb => "ImgBB",
+            Self::Ptpimg => "PTPImg",
+            Self::Chevereto => "Chevereto",
+            Self::Lsky => "Lsky Pro",
+            Self::Custom => "自定义 HTTP",
+        }
+    }
+
+    pub fn needs_endpoint(self) -> bool {
+        matches!(self, Self::Chevereto | Self::Lsky | Self::Custom)
+    }
+
+    pub fn needs_api_key(self) -> bool {
+        matches!(
+            self,
+            Self::Imgbb | Self::Ptpimg | Self::Chevereto | Self::Lsky
+        )
+    }
+
+    pub fn default_endpoint_hint(self) -> &'static str {
+        match self {
+            Self::Chevereto => "https://example.com/api/1/upload",
+            Self::Lsky => "https://example.com/api/v1/upload",
+            Self::Custom => "https://example.com/upload",
+            _ => "",
+        }
+    }
+}
+
+/// 图床上传成功后的自动复制格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageLinkFormat {
+    /// `[url=...][img]...[/img][/url]`（无缩略图时退化为 `[img]...[/img]`）
+    BbcodeThumb,
+    /// `[img]https://...[/img]`
+    Bbcode,
+    /// `https://...`
+    DirectUrl,
+    /// `![](https://...)`
+    Markdown,
+}
+
+impl Default for ImageLinkFormat {
+    fn default() -> Self {
+        Self::BbcodeThumb
+    }
+}
+
+impl ImageLinkFormat {
+    pub const ALL: [Self; 4] = [
+        Self::BbcodeThumb,
+        Self::Bbcode,
+        Self::DirectUrl,
+        Self::Markdown,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BbcodeThumb => "BBCode 缩略图",
+            Self::Bbcode => "BBCode 原图",
+            Self::DirectUrl => "原图直链",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+fn default_upload_field_name() -> String {
+    "file".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentDisc {
     pub path: String,
@@ -330,6 +436,26 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub hdr_spu_tonemap: bool,
 
+    // 图床一键上传配置
+    #[serde(default)]
+    pub image_host_provider: ImageHostProvider,
+    #[serde(default)]
+    pub image_host_endpoint: String,
+    #[serde(default)]
+    pub image_host_api_key: String,
+    #[serde(default = "default_upload_field_name")]
+    pub image_host_field_name: String,
+    #[serde(default)]
+    pub image_host_custom_header: String,
+    #[serde(default)]
+    pub image_host_json_path: String,
+    #[serde(default)]
+    pub image_host_proxy: String,
+    #[serde(default)]
+    pub image_host_link_format: ImageLinkFormat,
+    #[serde(default)]
+    pub image_host_auto_upload: bool,
+
     // 外观与工作台记忆
     #[serde(default)]
     pub theme_mode: ThemeMode,
@@ -372,6 +498,15 @@ impl Default for AppConfig {
             hdr_source_peak: default_hdr_source_peak(),
             hdr_snapshot_tonemap: true,
             hdr_spu_tonemap: true,
+            image_host_provider: ImageHostProvider::default(),
+            image_host_endpoint: String::new(),
+            image_host_api_key: String::new(),
+            image_host_field_name: default_upload_field_name(),
+            image_host_custom_header: String::new(),
+            image_host_json_path: String::new(),
+            image_host_proxy: String::new(),
+            image_host_link_format: ImageLinkFormat::default(),
+            image_host_auto_upload: false,
             theme_mode: ThemeMode::default(),
             show_side_panel: true,
             volume: default_volume(),
@@ -404,6 +539,15 @@ impl AppConfig {
         self.volume = self.volume.clamp(0, 100);
         self.window_size[0] = self.window_size[0].clamp(960.0, 3840.0);
         self.window_size[1] = self.window_size[1].clamp(560.0, 2160.0);
+        self.image_host_endpoint = self.image_host_endpoint.trim().to_string();
+        self.image_host_api_key = self.image_host_api_key.trim().to_string();
+        self.image_host_field_name = self.image_host_field_name.trim().to_string();
+        if self.image_host_field_name.is_empty() {
+            self.image_host_field_name = default_upload_field_name();
+        }
+        self.image_host_custom_header = self.image_host_custom_header.trim().to_string();
+        self.image_host_json_path = self.image_host_json_path.trim().to_string();
+        self.image_host_proxy = self.image_host_proxy.trim().to_string();
 
         for r in &mut self.recent_discs {
             r.path = strip_win_verbatim_str(&r.path);

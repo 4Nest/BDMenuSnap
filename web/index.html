@@ -195,7 +195,13 @@
               <option value="composite">始终含菜单</option>
               <option value="native">仅原生帧</option>
             </select>
-            <button id="btn-refresh-shots" class="btn btn-ghost btn-sm">刷新</button>
+            <button id="btn-upload-all" class="btn btn-ghost btn-sm" title="一键上传全部截图并复制链接">全部上传</button>
+            <button id="btn-imghost-pop" class="btn-icon" title="图床上传设置">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M7 18a4.5 4.5 0 0 1-.8-8.9A5.5 5.5 0 0 1 17 8.5a4 4 0 0 1 1 7.8"/><path d="M12 20v-8m-3 3 3-3 3 3"/></svg>
+            </button>
+            <button id="btn-refresh-shots" class="btn-icon" title="刷新画廊">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/></svg>
+            </button>
           </div>
           <div id="gallery-list" class="gallery-list"></div>
         </section>
@@ -289,12 +295,69 @@
     </div>
   </div>
 
+  <!-- 图床上传设置弹窗 -->
+  <div id="imghost-modal" class="modal-backdrop hidden">
+    <div class="modal-panel hdr-panel">
+      <div class="modal-head">
+        <h3>图床上传</h3>
+        <button id="btn-close-imghost" class="btn-icon"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="hdr-body">
+        <div class="form-line">
+          <span class="form-lbl">图床服务</span>
+          <div id="ih-provider-group" class="chip-group">
+            <button class="chip" data-prov="Pixhost">Pixhost (免Key)</button>
+            <button class="chip" data-prov="Imgbb">ImgBB</button>
+            <button class="chip" data-prov="Ptpimg">PTPImg</button>
+            <button class="chip" data-prov="Chevereto">Chevereto</button>
+            <button class="chip" data-prov="Lsky">Lsky Pro</button>
+            <button class="chip" data-prov="Custom">自定义</button>
+          </div>
+        </div>
+        <div id="ih-row-endpoint" class="form-line hidden">
+          <span class="form-lbl">接口地址</span>
+          <input id="ih-endpoint" type="text" class="text-input" placeholder="https://example.com/api/1/upload" />
+        </div>
+        <div id="ih-row-key" class="form-line hidden">
+          <span class="form-lbl">API Key / Token <span id="ih-key-status" class="muted"></span></span>
+          <input id="ih-apikey" type="password" class="text-input" placeholder="留空保持已保存的密钥" autocomplete="off" />
+        </div>
+        <div id="ih-row-custom" class="form-line hidden">
+          <span class="form-lbl">自定义字段 / 请求头 / JSON 路径</span>
+          <div class="input-row-2">
+            <input id="ih-field" type="text" class="text-input" placeholder="文件字段名 (file)" />
+            <input id="ih-jpath" type="text" class="text-input" placeholder="JSON 路径 (留空自动嗅探)" />
+          </div>
+          <input id="ih-header" type="text" class="text-input" placeholder="自定义 Header (如 Authorization: Bearer ...)" />
+        </div>
+        <div class="form-line">
+          <span class="form-lbl">复制格式</span>
+          <div id="ih-format-group" class="chip-group">
+            <button class="chip" data-fmt="BbcodeThumb">BBCode 缩略图</button>
+            <button class="chip" data-fmt="Bbcode">BBCode 原图</button>
+            <button class="chip" data-fmt="DirectUrl">原图直链</button>
+            <button class="chip" data-fmt="Markdown">Markdown</button>
+          </div>
+        </div>
+        <div class="form-line">
+          <span class="form-lbl">HTTP 代理（可选）</span>
+          <input id="ih-proxy" type="text" class="text-input" placeholder="留空自动继承 HTTPS_PROXY / HTTP_PROXY" />
+        </div>
+        <label class="chk-row"><input id="ih-auto-chk" type="checkbox" /> <span>每次截图后自动上传图床并复制链接</span></label>
+        <div class="modal-foot">
+          <button id="btn-save-imghost" class="btn btn-primary btn-sm">保存配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 无损大图灯箱 -->
   <div id="lightbox-modal" class="modal-backdrop lightbox-backdrop hidden">
     <div class="lightbox-head">
       <span id="lb-title" class="lb-title"></span>
       <span id="lb-meta" class="mono-num muted"></span>
       <div class="lb-actions">
+        <button id="lb-upload" class="btn btn-ghost btn-sm" title="上传图床并复制外链">上传图床</button>
         <a id="lb-download" class="btn btn-ghost btn-sm" download>下载 PNG</a>
         <button id="lb-prev" class="btn-icon" title="上一张 (←)"><svg viewBox="0 0 24 24" class="ico"><path d="M15 6l-6 6 6 6"/></svg></button>
         <button id="lb-next" class="btn-icon" title="下一张 (→)"><svg viewBox="0 0 24 24" class="ico"><path d="M9 6l6 6-6 6"/></svg></button>

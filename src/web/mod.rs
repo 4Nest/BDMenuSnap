@@ -7,7 +7,9 @@ pub mod session;
 
 use crate::config::CaptureMode;
 use crate::web::auth::{extract_session_token, SESSION_COOKIE};
-use crate::web::session::{HdmvExportReq, HdrUpdateReq, PlayerCmdReq, WebAppState};
+use crate::web::session::{
+    HdmvExportReq, HdrUpdateReq, ImageHostUpdateReq, PlayerCmdReq, WebAppState,
+};
 use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -175,8 +177,11 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route("/api/player/cmd", post(api_player_cmd))
         .route("/api/player/mouse", post(api_player_mouse))
         .route("/api/hdr", post(api_hdr_update))
+        .route("/api/image-host", get(api_image_host_get).post(api_image_host_update))
         .route("/api/capture", post(api_capture))
         .route("/api/shots", get(api_shots_list))
+        .route("/api/shots/upload", post(api_shot_upload))
+        .route("/api/shots/upload-batch", post(api_shots_upload_batch))
         .route("/api/shots/*rel", get(api_shot_get).delete(api_shot_delete))
         .route("/api/bdinfo", get(api_bdinfo))
         .route("/api/hdmv/export", post(api_hdmv_export))
@@ -464,6 +469,56 @@ async fn api_hdr_update(
     match state.update_hdr(req) {
         Ok(dto) => Json(dto).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_image_host_get(State(state): State<Arc<WebAppState>>) -> impl IntoResponse {
+    Json(state.get_image_host_dto())
+}
+
+async fn api_image_host_update(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ImageHostUpdateReq>,
+) -> Response {
+    match state.update_image_host(req) {
+        Ok(dto) => Json(dto).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShotUploadReq {
+    rel_path: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_shot_upload(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ShotUploadReq>,
+) -> Response {
+    let st = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || st.upload_shot(&req.rel_path, req.force)).await {
+        Ok(Ok(u)) => Json(u).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShotUploadBatchReq {
+    rel_paths: Vec<String>,
+}
+
+async fn api_shots_upload_batch(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ShotUploadBatchReq>,
+) -> Response {
+    let st = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || st.upload_shots_batch(req.rel_paths)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

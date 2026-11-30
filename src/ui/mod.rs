@@ -15,6 +15,7 @@ use crate::disc::{resolve_disc_collection, sanitize_filename, DiscCollection, Di
 use crate::hdr_tonemap::HdrToneMapParams;
 use crate::hdmv::{self, ExportOptions, ExportProgress, IgsClipSummary};
 use crate::icons::load_brand_logo_color_image;
+use crate::image_host::{self, ImageHostConfig, UploadedImage};
 use crate::popup_menu::{cursor_screen_pos, show_styled_popup, MenuAnchor, MenuEntry};
 use crate::theme::{apply_theme, install_fonts, Palette};
 use crate::tooltip::FloatingTooltip;
@@ -28,12 +29,12 @@ use chrono::Local;
 use eframe::egui::{self, TextureHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
@@ -96,8 +97,32 @@ pub enum SettingsTab {
     General,
     Disc,
     Hdr,
+    ImageHost,
     Engine,
     Shortcuts,
+}
+
+pub enum NativeCapMsg {
+    Ready {
+        dest: PathBuf,
+        copy_cb: bool,
+        frame: crate::d3d11_spu_fix::NativeCapturedFrame,
+    },
+    Fallback {
+        dest: PathBuf,
+        copy_cb: bool,
+        video_size: (u32, u32),
+    },
+}
+
+pub enum UploadMsg {
+    Single {
+        path: PathBuf,
+        result: Result<UploadedImage, String>,
+    },
+    BatchDone {
+        results: Vec<(PathBuf, Result<UploadedImage, String>)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +222,13 @@ pub struct DiscSnapApp {
     // 侧栏与画廊
     pub side_tab: SideTab,
     pub gallery: Vec<GalleryShot>,
+    pub uploaded_shots: HashMap<PathBuf, UploadedImage>,
+    pub uploading_shots: HashSet<PathBuf>,
+    pub batch_uploading: bool,
+    upload_tx: Sender<UploadMsg>,
+    upload_rx: Receiver<UploadMsg>,
+    native_cap_tx: Sender<NativeCapMsg>,
+    native_cap_rx: Receiver<NativeCapMsg>,
 
     // BDInfo 异步扫描与视图状态
     pub bdinfo_report: Option<BdInfoReport>,
@@ -219,6 +251,7 @@ pub struct DiscSnapApp {
     // 提示与导出任务
     pub toast: Option<(String, bool, Instant)>,
     pub export_task: Option<ExportTask>,
+    egui_ctx: egui::Context,
     last_window_size: [f32; 2],
     last_size_save: Instant,
 }
@@ -264,6 +297,8 @@ impl DiscSnapApp {
         let opts = Self::engine_options_with_region(&cfg, &active_region);
         let worker = Some(VlcWorker::spawn(video_hwnd, opts, wake_cb));
         let last_window_size = cfg.window_size;
+        let (upload_tx, upload_rx) = mpsc::channel();
+        let (native_cap_tx, native_cap_rx) = mpsc::channel();
 
         Self {
             cfg,
@@ -293,6 +328,13 @@ impl DiscSnapApp {
             brand_logo,
             side_tab: SideTab::Gallery,
             gallery: Vec::new(),
+            uploaded_shots: HashMap::new(),
+            uploading_shots: HashSet::new(),
+            batch_uploading: false,
+            upload_tx,
+            upload_rx,
+            native_cap_tx,
+            native_cap_rx,
             bdinfo_report: None,
             bdinfo_rx: None,
             bdinfo_loading: false,
@@ -309,6 +351,7 @@ impl DiscSnapApp {
             lightbox_zoom: 1.0,
             toast: None,
             export_task: None,
+            egui_ctx: cc.egui_ctx.clone(),
             last_window_size,
             last_size_save: Instant::now(),
         }
@@ -910,25 +953,121 @@ impl DiscSnapApp {
         };
 
         if use_composite {
-            if let Some(ref host) = self.host {
-                match host.capture_composite_png(&dest, self.snap.video_size) {
-                    Ok(()) => {
-                        if let Some(ref w) = self.worker {
-                            w.submit_external_snapshot(dest, copy_cb);
-                        }
-                        return;
+            // 优先通过 D3D11 GPU 离屏按片源原始分辨率渲染捕获完整合成画面（含视频 + 菜单/字幕图层 + 实时 HDR 映射），
+            // 在后台线程执行避免任何 UI 阻塞；若非 D3D11 渲染器或超时，则平滑回退至窗口捕获或原生截图。
+            let tx = self.native_cap_tx.clone();
+            let ctx_wake = self.egui_ctx.clone();
+            let video_size = self.snap.video_size;
+            std::thread::spawn(move || {
+                match crate::d3d11_spu_fix::capture_d3d11_native_rgba(
+                    video_size,
+                    Duration::from_millis(850),
+                ) {
+                    Ok(frame) => {
+                        let _ = tx.send(NativeCapMsg::Ready {
+                            dest,
+                            copy_cb,
+                            frame,
+                        });
                     }
                     Err(_) => {
-                        // 窗口最小化或不可见时平滑回退至 libVLC 原生截图
+                        let _ = tx.send(NativeCapMsg::Fallback {
+                            dest,
+                            copy_cb,
+                            video_size,
+                        });
                     }
                 }
-            }
+                ctx_wake.request_repaint();
+            });
+            return;
         }
 
         self.send_cmd(VlcCmd::TakeSnapshot {
             dest,
             copy_clipboard: copy_cb,
             hdr_tonemap: self.cfg.hdr_snapshot_tonemap,
+        });
+    }
+
+    pub fn upload_shot(&mut self, path: PathBuf, force_reupload: bool) {
+        if !force_reupload {
+            if let Some(existing) = self.uploaded_shots.get(&path).cloned() {
+                let text = existing.format_with(self.cfg.image_host_link_format);
+                let msg = format!(
+                    "已复制图床链接 ({})",
+                    self.cfg.image_host_link_format.label()
+                );
+                self.copy_text_to_clipboard(text, &msg);
+                return;
+            }
+        }
+        if self.uploading_shots.contains(&path) {
+            return;
+        }
+        self.uploading_shots.insert(path.clone());
+        let host_cfg = ImageHostConfig::from_app(&self.cfg);
+        let provider_lbl = host_cfg.provider.label();
+        self.set_toast(format!("正在上传至 {provider_lbl}..."), false, 15);
+        let tx = self.upload_tx.clone();
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = image_host::upload_image_file(&path, &host_cfg);
+            let _ = tx.send(UploadMsg::Single { path, result });
+            wake.request_repaint();
+        });
+    }
+
+    pub fn upload_all_shots(&mut self) {
+        if self.batch_uploading || self.gallery.is_empty() {
+            return;
+        }
+        // 按当前画廊顺序批量上传尚未上传的截图，全部完成后统一复制合并后的链接块
+        let paths: Vec<PathBuf> = self.gallery.iter().map(|g| g.path.clone()).collect();
+        let existing_map = self.uploaded_shots.clone();
+        let pending: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !existing_map.contains_key(*p))
+            .cloned()
+            .collect();
+
+        if pending.is_empty() {
+            let fmt = self.cfg.image_host_link_format;
+            let lines: Vec<String> = paths
+                .iter()
+                .filter_map(|p| existing_map.get(p).map(|u| u.format_with(fmt)))
+                .collect();
+            if !lines.is_empty() {
+                let msg = format!("已复制全部 {} 张图床链接 ({})", lines.len(), fmt.label());
+                self.copy_text_to_clipboard(lines.join("\n"), &msg);
+            }
+            return;
+        }
+
+        self.batch_uploading = true;
+        for p in &pending {
+            self.uploading_shots.insert(p.clone());
+        }
+        let host_cfg = ImageHostConfig::from_app(&self.cfg);
+        self.set_toast(
+            format!(
+                "正在批量上传 {} 张截图至 {}...",
+                pending.len(),
+                host_cfg.provider.label()
+            ),
+            false,
+            60,
+        );
+        let tx = self.upload_tx.clone();
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let mut results = Vec::with_capacity(pending.len());
+            for p in pending {
+                let res = image_host::upload_image_file(&p, &host_cfg);
+                results.push((p, res));
+            }
+            let _ = tx.send(UploadMsg::BatchDone { results });
+            wake.request_repaint();
         });
     }
 
@@ -2062,6 +2201,7 @@ impl DiscSnapApp {
                     } else {
                         ""
                     };
+                    let shot_path = res.path.clone();
                     self.push_gallery_texture(
                         ctx,
                         res.path,
@@ -2079,6 +2219,9 @@ impl DiscSnapApp {
                         false,
                         3,
                     );
+                    if self.cfg.image_host_auto_upload {
+                        self.upload_shot(shot_path, false);
+                    }
                 }
                 VlcEvent::ExistingShotsLoaded { disc_key, items } => {
                     if disc_key == self.active_disc_key {
@@ -2143,6 +2286,127 @@ impl DiscSnapApp {
                             "该 BD-J 原盘未实现鼠标接口，请直接按键盘 ↑↓←→ 与 Enter 选择",
                             false,
                             4,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 接收后台 D3D11 原生分辨率合成截图结果
+        let mut cap_msgs = Vec::new();
+        while let Ok(m) = self.native_cap_rx.try_recv() {
+            cap_msgs.push(m);
+        }
+        for msg in cap_msgs {
+            match msg {
+                NativeCapMsg::Ready {
+                    dest,
+                    copy_cb,
+                    frame,
+                } => {
+                    if let Some(ref w) = self.worker {
+                        w.submit_external_rgba_snapshot(
+                            dest,
+                            frame.width,
+                            frame.height,
+                            frame.rgba,
+                            frame.hdr_mapped,
+                            copy_cb,
+                        );
+                    }
+                }
+                NativeCapMsg::Fallback {
+                    dest,
+                    copy_cb,
+                    video_size,
+                } => {
+                    let mut handled = false;
+                    if let Some(ref host) = self.host {
+                        if host.capture_composite_png(&dest, video_size).is_ok() {
+                            if let Some(ref w) = self.worker {
+                                w.submit_external_snapshot(dest.clone(), copy_cb);
+                            }
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        self.send_cmd(VlcCmd::TakeSnapshot {
+                            dest,
+                            copy_clipboard: copy_cb,
+                            hdr_tonemap: self.cfg.hdr_snapshot_tonemap,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 接收图床异步上传结果
+        let mut upload_msgs = Vec::new();
+        while let Ok(m) = self.upload_rx.try_recv() {
+            upload_msgs.push(m);
+        }
+        for msg in upload_msgs {
+            match msg {
+                UploadMsg::Single { path, result } => {
+                    self.uploading_shots.remove(&path);
+                    match result {
+                        Ok(uploaded) => {
+                            let text = uploaded.format_with(self.cfg.image_host_link_format);
+                            self.uploaded_shots.insert(path, uploaded);
+                            let msg = format!(
+                                "图床上传成功 · 已复制 ({})",
+                                self.cfg.image_host_link_format.label()
+                            );
+                            self.copy_text_to_clipboard(text, &msg);
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("图床上传失败: {e}"), true, 5);
+                        }
+                    }
+                }
+                UploadMsg::BatchDone { results } => {
+                    self.batch_uploading = false;
+                    let mut ok_cnt = 0usize;
+                    let mut err_cnt = 0usize;
+                    let mut last_err = String::new();
+                    for (path, res) in results {
+                        self.uploading_shots.remove(&path);
+                        match res {
+                            Ok(u) => {
+                                self.uploaded_shots.insert(path, u);
+                                ok_cnt += 1;
+                            }
+                            Err(e) => {
+                                err_cnt += 1;
+                                last_err = e;
+                            }
+                        }
+                    }
+                    let fmt = self.cfg.image_host_link_format;
+                    let all_lines: Vec<String> = self
+                        .gallery
+                        .iter()
+                        .filter_map(|g| self.uploaded_shots.get(&g.path).map(|u| u.format_with(fmt)))
+                        .collect();
+                    if !all_lines.is_empty() {
+                        if let Ok(mut cb) = Clipboard::new() {
+                            let _ = cb.set_text(all_lines.join("\n"));
+                        }
+                    }
+                    if err_cnt == 0 {
+                        self.set_toast(
+                            format!(
+                                "批量上传完成 ({ok_cnt} 张) · 已复制全部 {} 张链接",
+                                all_lines.len()
+                            ),
+                            false,
+                            4,
+                        );
+                    } else {
+                        self.set_toast(
+                            format!("批量上传完成：成功 {ok_cnt}、失败 {err_cnt} ({last_err})"),
+                            true,
+                            5,
                         );
                     }
                 }

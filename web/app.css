@@ -485,6 +485,21 @@ input[type="text"]:focus, input[type="password"]:focus {
 }
 .shot-sub { font-size: 10.5px; color: var(--text-3); }
 .shot-acts { display: flex; gap: 2px; flex-shrink: 0; }
+.btn-icon.uploaded { color: var(--accent); background: var(--accent-soft); }
+.text-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: 12px;
+  outline: none;
+}
+.text-input:focus { border-color: var(--accent); }
+.input-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.modal-foot { display: flex; justify-content: flex-end; padding-top: 4px; }
 
 /* 原盘与 IGS 区 */
 .side-section {

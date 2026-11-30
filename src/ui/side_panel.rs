@@ -86,6 +86,7 @@ pub fn show(app: &mut DiscSnapApp, ctx: &egui::Context) {
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
                                 if icon_button(
                                     ui,
                                     &p,
@@ -105,6 +106,27 @@ pub fn show(app: &mut DiscSnapApp, ctx: &egui::Context) {
                                     };
                                     let _ = fs::create_dir_all(&d);
                                     open_in_explorer(&d);
+                                }
+                                if app.side_tab == SideTab::Gallery && !app.gallery.is_empty() {
+                                    let tip = if app.batch_uploading {
+                                        "正在批量上传图床..."
+                                    } else {
+                                        "一键上传全部画廊截图并复制链接"
+                                    };
+                                    if icon_button(
+                                        ui,
+                                        &p,
+                                        Icon::CloudUpload,
+                                        vec2(24.0, 24.0),
+                                        14.0,
+                                        !app.batch_uploading,
+                                        app.batch_uploading,
+                                        tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.upload_all_shots();
+                                    }
                                 }
                             });
                         });
@@ -187,6 +209,7 @@ fn show_gallery_tab(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
     let mut open_lightbox: Option<usize> = None;
     let mut open_external: Option<std::path::PathBuf> = None;
     let mut copy_path: Option<std::path::PathBuf> = None;
+    let mut upload_req: Option<(std::path::PathBuf, bool)> = None;
     let mut locate_path: Option<std::path::PathBuf> = None;
     let mut delete_idx: Option<usize> = None;
 
@@ -295,6 +318,42 @@ fn show_gallery_tab(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
                         {
                             copy_path = Some(shot.path.clone());
                         }
+                        let is_uploading = app.uploading_shots.contains(&shot.path);
+                        let uploaded_info = app.uploaded_shots.get(&shot.path);
+                        let (up_icon, up_tip) = if is_uploading {
+                            (Icon::CloudUpload, "正在上传至图床...".to_string())
+                        } else if let Some(u) = uploaded_info {
+                            (
+                                Icon::Link,
+                                format!(
+                                    "已上传 ({}) · 点击复制链接\nShift+点击重新上传\n{}",
+                                    u.provider.label(),
+                                    u.direct_url
+                                ),
+                            )
+                        } else {
+                            (
+                                Icon::CloudUpload,
+                                format!(
+                                    "一键上传图床 ({})",
+                                    app.cfg.image_host_provider.label()
+                                ),
+                            )
+                        };
+                        let up_resp = icon_button(
+                            ui,
+                            p,
+                            up_icon,
+                            vec2(22.0, 22.0),
+                            13.0,
+                            !is_uploading,
+                            uploaded_info.is_some(),
+                            &up_tip,
+                        );
+                        if up_resp.clicked() {
+                            let force = ui.input(|i| i.modifiers.shift);
+                            upload_req = Some((shot.path.clone(), force));
+                        }
                     });
                 });
 
@@ -317,6 +376,9 @@ fn show_gallery_tab(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
     if let Some(path) = copy_path {
         copy_image_file_async(path);
         app.set_toast("已复制到剪贴板", false, 2);
+    }
+    if let Some((path, force)) = upload_req {
+        app.upload_shot(path, force);
     }
     if let Some(path) = locate_path {
         open_in_explorer(&path);

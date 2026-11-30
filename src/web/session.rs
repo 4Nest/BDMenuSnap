@@ -3,6 +3,7 @@
 use crate::bdinfo::{scan_bdmv, BdInfoReport};
 use crate::config::{
     load_config, save_config, AppConfig, CaptureMode, HdrOutputMode, HdrToneMapAlgo, HwDecodeMode,
+    ImageHostProvider, ImageLinkFormat,
 };
 use crate::disc::{
     format_bytes, resolve_disc_collection, sanitize_filename, DiscCollection, DiscInfo, DiscKind,
@@ -12,6 +13,7 @@ use crate::hdmv::{export_hdmv_menus_with_opts, ffmpeg_has_libplacebo, ExportOpti
 use crate::hdr_tonemap::{tonemap_rgba8_inplace, HdrSignalKind};
 use crate::hdr_tonemap::HdrToneMapParams;
 use crate::headless_host::HeadlessHost;
+use crate::image_host::{self, ImageHostConfig, UploadedImage};
 use crate::vlc::{
     EngineOptions, PlaybackSnapshot, VlcCmd, VlcEvent, VlcWorker, NAV_ACTIVATE, NAV_DOWN,
     NAV_LEFT, NAV_POPUP, NAV_RIGHT, NAV_UP,
@@ -22,7 +24,7 @@ use chrono::{DateTime, Local};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +61,51 @@ pub struct ShotItemDto {
     pub size_label: String,
     pub time_label: String,
     pub is_hdmv_export: bool,
+    pub uploaded: Option<UploadedImage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageHostDto {
+    pub provider: ImageHostProvider,
+    pub endpoint: String,
+    pub api_key_set: bool,
+    pub field_name: String,
+    pub custom_header: String,
+    pub json_path: String,
+    pub proxy: String,
+    pub link_format: ImageLinkFormat,
+    pub auto_upload: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImageHostUpdateReq {
+    pub provider: Option<ImageHostProvider>,
+    pub endpoint: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub field_name: Option<String>,
+    pub custom_header: Option<String>,
+    pub json_path: Option<String>,
+    pub proxy: Option<String>,
+    pub link_format: Option<ImageLinkFormat>,
+    pub auto_upload: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadBatchItemDto {
+    pub rel_path: String,
+    pub ok: bool,
+    pub uploaded: Option<UploadedImage>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadBatchResultDto {
+    pub ok_count: usize,
+    pub err_count: usize,
+    pub joined_text: String,
+    pub items: Vec<UploadBatchItemDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,6 +239,7 @@ struct SessionInner {
     toast_seq: u64,
     toast: Option<ToastDto>,
     pending_native_snap: Option<std::sync::mpsc::Sender<Result<ShotItemDto, String>>>,
+    uploaded_shots: HashMap<PathBuf, UploadedImage>,
 }
 
 pub struct WebAppState {
@@ -204,6 +252,7 @@ pub struct WebAppState {
     pub latest_frame: Mutex<LatestFrame>,
     pub frame_notify: Notify,
     last_view_ms: AtomicU64,
+    capturing_native: AtomicBool,
     shutdown_flag: AtomicBool,
 }
 
@@ -287,10 +336,12 @@ impl WebAppState {
                 toast_seq: 0,
                 toast: None,
                 pending_native_snap: None,
+                uploaded_shots: HashMap::new(),
             }),
             latest_frame: Mutex::new(LatestFrame::default()),
             frame_notify: Notify::new(),
             last_view_ms: AtomicU64::new(0),
+            capturing_native: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
         });
 
@@ -380,6 +431,7 @@ impl WebAppState {
                                     size_label: format_bytes(sr.file_bytes),
                                     time_label: sr.time_label,
                                     is_hdmv_export: false,
+                                    uploaded: None,
                                 };
                                 let hdr_note = if sr.hdr_mapped { " (HDR→SDR)" } else { "" };
                                 Self::set_toast_locked(
@@ -442,7 +494,7 @@ impl WebAppState {
                 .map(|g| g.collection.is_some())
                 .unwrap_or(false);
 
-            if active_viewer && has_disc {
+            if active_viewer && has_disc && !self.capturing_native.load(Ordering::Acquire) {
                 if let Some(ref host) = self.headless {
                     #[allow(unused_mut)]
                     if let Some(mut frame) = host.capture_rgba() {
@@ -810,13 +862,41 @@ impl WebAppState {
     pub fn take_capture(&self, mode: CaptureMode) -> Result<ShotItemDto, String> {
         self.touch_viewer();
         let pb = self.playback_snapshot();
-        let in_menu = pb
-            .titles
-            .iter()
-            .find(|t| t.index == pb.cur_title)
-            .map(|t| t.is_menu)
-            .unwrap_or(false)
-            || pb.length_ms <= 0;
+        let (disc_name, hdr_snap, is_bdj, main_secs, auto_upload, host_cfg) = {
+            let inner = self.inner.lock().map_err(|_| "锁异常")?;
+            let disc = inner
+                .collection
+                .as_ref()
+                .and_then(|c| c.discs.get(inner.active_disc_idx));
+            let dn = disc
+                .map(|d| sanitize_filename(&d.name))
+                .unwrap_or_else(|| "Disc".to_string());
+            let is_bdj = disc
+                .map(|d| d.kind == DiscKind::BlurayBdj)
+                .unwrap_or(false);
+            let main_secs = disc
+                .and_then(|d| d.bdmv_meta.as_ref())
+                .map(|m| m.main_duration_secs)
+                .unwrap_or(0.0);
+            (
+                dn,
+                inner.cfg.hdr_snapshot_tonemap,
+                is_bdj,
+                main_secs,
+                inner.cfg.image_host_auto_upload,
+                ImageHostConfig::from_app(&inner.cfg),
+            )
+        };
+
+        let cur_secs = pb.length_ms as f64 / 1000.0;
+        let in_menu = pb.length_ms < 2000
+            || pb
+                .titles
+                .iter()
+                .find(|t| t.index == pb.cur_title)
+                .map(|t| t.is_menu)
+                .unwrap_or(false)
+            || (is_bdj && (cur_secs < 480.0 || (main_secs > 1800.0 && cur_secs > main_secs * 1.3)));
 
         let use_composite = match mode {
             CaptureMode::Composite => true,
@@ -824,28 +904,21 @@ impl WebAppState {
             CaptureMode::Smart => in_menu,
         };
 
-        let (disc_name, hdr_snap) = {
-            let inner = self.inner.lock().map_err(|_| "锁异常")?;
-            let dn = inner
-                .collection
-                .as_ref()
-                .and_then(|c| c.discs.get(inner.active_disc_idx))
-                .map(|d| sanitize_filename(&d.name))
-                .unwrap_or_else(|| "Disc".to_string());
-            (dn, inner.cfg.hdr_snapshot_tonemap)
-        };
         let ts = Local::now().format("%Y%m%d_%H%M%S_%3f");
         let dir = self.current_shot_dir();
         let filename = format!("{disc_name}_{ts}.png");
         let dest = dir.join(&filename);
 
-        if use_composite {
+        let mut shot_dto = if use_composite {
             let Some(ref host) = self.headless else {
                 return Err("当前未启用无头视频宿主，无法截取合成菜单".to_string());
             };
+            self.capturing_native.store(true, Ordering::Release);
             #[allow(unused_mut)]
-            let mut frame = host
-                .capture_rgba()
+            let frame_opt = host.capture_native_rgba(pb.video_size);
+            self.capturing_native.store(false, Ordering::Release);
+            #[allow(unused_mut)]
+            let mut frame = frame_opt
                 .ok_or_else(|| "当前无有效合成视频画面可截取".to_string())?;
             #[cfg(not(windows))]
             {
@@ -857,16 +930,29 @@ impl WebAppState {
             }
             let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
                 .ok_or_else(|| "构造图像缓冲失败".to_string())?;
-            img.save(&dest).map_err(|e| format!("保存 PNG 失败: {e}"))?;
+            // 原子落盘：先写 .tmp 再 rename 为 .png，彻底杜绝前端轮询读取半截文件
+            let tmp_dest = dir.join(format!(".{filename}.tmp"));
+            img.save_with_format(&tmp_dest, image::ImageFormat::Png)
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_dest);
+                    format!("保存 PNG 失败: {e}")
+                })?;
+            if fs::rename(&tmp_dest, &dest).is_err() {
+                fs::copy(&tmp_dest, &dest).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_dest);
+                    format!("落盘 PNG 失败: {e}")
+                })?;
+                let _ = fs::remove_file(&tmp_dest);
+            }
             let file_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             if let Ok(mut inner) = self.inner.lock() {
                 Self::set_toast_locked(
                     &mut inner,
-                    format!("已截取含菜单无损图 {}×{}", frame.width, frame.height),
+                    format!("已截取原分辨率含菜单无损图 {}×{}", frame.width, frame.height),
                     false,
                 );
             }
-            Ok(ShotItemDto {
+            ShotItemDto {
                 name: filename.clone(),
                 rel_path: filename,
                 width: frame.width,
@@ -875,7 +961,8 @@ impl WebAppState {
                 size_label: format_bytes(file_bytes),
                 time_label: Local::now().format("%H:%M:%S").to_string(),
                 is_hdmv_export: false,
-            })
+                uploaded: None,
+            }
         } else {
             let (tx, rx) = std::sync::mpsc::channel();
             {
@@ -883,20 +970,164 @@ impl WebAppState {
                 inner.pending_native_snap = Some(tx);
             }
             self.send_vlc(VlcCmd::TakeSnapshot {
-                dest,
+                dest: dest.clone(),
                 copy_clipboard: false,
                 hdr_tonemap: hdr_snap,
             });
             match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(res) => res,
+                Ok(Ok(dto)) => dto,
+                Ok(Err(e)) => return Err(e),
                 Err(_) => {
                     if let Ok(mut inner) = self.inner.lock() {
                         inner.pending_native_snap = None;
                     }
-                    Err("等待原生视频帧截图超时，请确认正在播放正片或切换为含菜单截图".to_string())
+                    return Err(
+                        "等待原生视频帧截图超时，请确认正在播放正片或切换为含菜单截图".to_string(),
+                    );
+                }
+            }
+        };
+
+        if auto_upload {
+            if let Ok(uploaded) = image_host::upload_image_file(&dest, &host_cfg) {
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.uploaded_shots.insert(dest.clone(), uploaded.clone());
+                }
+                shot_dto.uploaded = Some(uploaded);
+            }
+        }
+
+        Ok(shot_dto)
+    }
+
+    pub fn get_image_host_dto(&self) -> ImageHostDto {
+        let Ok(inner) = self.inner.lock() else {
+            return ImageHostDto {
+                provider: ImageHostProvider::default(),
+                endpoint: String::new(),
+                api_key_set: false,
+                field_name: "file".to_string(),
+                custom_header: String::new(),
+                json_path: String::new(),
+                proxy: String::new(),
+                link_format: ImageLinkFormat::default(),
+                auto_upload: false,
+            };
+        };
+        Self::build_image_host_dto(&inner.cfg)
+    }
+
+    fn build_image_host_dto(cfg: &AppConfig) -> ImageHostDto {
+        ImageHostDto {
+            provider: cfg.image_host_provider,
+            endpoint: cfg.image_host_endpoint.clone(),
+            api_key_set: !cfg.image_host_api_key.trim().is_empty(),
+            field_name: cfg.image_host_field_name.clone(),
+            custom_header: cfg.image_host_custom_header.clone(),
+            json_path: cfg.image_host_json_path.clone(),
+            proxy: cfg.image_host_proxy.clone(),
+            link_format: cfg.image_host_link_format,
+            auto_upload: cfg.image_host_auto_upload,
+        }
+    }
+
+    pub fn update_image_host(&self, req: ImageHostUpdateReq) -> Result<ImageHostDto, String> {
+        let mut inner = self.inner.lock().map_err(|_| "锁异常")?;
+        if let Some(p) = req.provider {
+            inner.cfg.image_host_provider = p;
+        }
+        if let Some(ep) = req.endpoint {
+            inner.cfg.image_host_endpoint = ep;
+        }
+        if req.clear_api_key {
+            inner.cfg.image_host_api_key.clear();
+        } else if let Some(k) = req.api_key {
+            if !k.trim().is_empty() {
+                inner.cfg.image_host_api_key = k;
+            }
+        }
+        if let Some(f) = req.field_name {
+            inner.cfg.image_host_field_name = f;
+        }
+        if let Some(h) = req.custom_header {
+            inner.cfg.image_host_custom_header = h;
+        }
+        if let Some(jp) = req.json_path {
+            inner.cfg.image_host_json_path = jp;
+        }
+        if let Some(pr) = req.proxy {
+            inner.cfg.image_host_proxy = pr;
+        }
+        if let Some(fmt) = req.link_format {
+            inner.cfg.image_host_link_format = fmt;
+        }
+        if let Some(au) = req.auto_upload {
+            inner.cfg.image_host_auto_upload = au;
+        }
+        inner.cfg.sanitize();
+        save_config(&inner.cfg);
+        Self::set_toast_locked(&mut inner, "图床配置已保存", false);
+        Ok(Self::build_image_host_dto(&inner.cfg))
+    }
+
+    pub fn upload_shot(&self, rel: &str, force: bool) -> Result<UploadedImage, String> {
+        let path = self.resolve_shot_file(rel)?;
+        let (host_cfg, cached) = {
+            let inner = self.inner.lock().map_err(|_| "锁异常")?;
+            let cfg = ImageHostConfig::from_app(&inner.cfg);
+            let hit = (!force).then(|| inner.uploaded_shots.get(&path).cloned()).flatten();
+            (cfg, hit)
+        };
+        if let Some(mut u) = cached {
+            u.formatted = u.format_with(host_cfg.link_format);
+            return Ok(u);
+        }
+        let uploaded = image_host::upload_image_file(&path, &host_cfg)?;
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.uploaded_shots.insert(path, uploaded.clone());
+        }
+        Ok(uploaded)
+    }
+
+    pub fn upload_shots_batch(&self, rel_paths: Vec<String>) -> Result<UploadBatchResultDto, String> {
+        let host_cfg = {
+            let inner = self.inner.lock().map_err(|_| "锁异常")?;
+            ImageHostConfig::from_app(&inner.cfg)
+        };
+        let mut items = Vec::with_capacity(rel_paths.len());
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        let mut lines = Vec::new();
+        for rel in rel_paths {
+            match self.upload_shot(&rel, false) {
+                Ok(mut u) => {
+                    u.formatted = u.format_with(host_cfg.link_format);
+                    lines.push(u.formatted.clone());
+                    ok_count += 1;
+                    items.push(UploadBatchItemDto {
+                        rel_path: rel,
+                        ok: true,
+                        uploaded: Some(u),
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    err_count += 1;
+                    items.push(UploadBatchItemDto {
+                        rel_path: rel,
+                        ok: false,
+                        uploaded: None,
+                        error: Some(e),
+                    });
                 }
             }
         }
+        Ok(UploadBatchResultDto {
+            ok_count,
+            err_count,
+            joined_text: lines.join("\n"),
+            items,
+        })
     }
 
     pub fn list_shots(&self) -> Vec<ShotItemDto> {
@@ -952,6 +1183,12 @@ impl WebAppState {
         raw_files.sort_by(|a, b| b.3.cmp(&a.3));
         raw_files.truncate(120);
 
+        let (uploaded_map, link_fmt) = self
+            .inner
+            .lock()
+            .map(|g| (g.uploaded_shots.clone(), g.cfg.image_host_link_format))
+            .unwrap_or_default();
+
         raw_files
             .into_iter()
             .map(|(path, rel, is_hdmv, mtime, bytes)| {
@@ -962,6 +1199,10 @@ impl WebAppState {
                     .and_then(|s| s.to_str())
                     .unwrap_or(&rel)
                     .to_string();
+                let uploaded = uploaded_map.get(&path).cloned().map(|mut u| {
+                    u.formatted = u.format_with(link_fmt);
+                    u
+                });
                 ShotItemDto {
                     name: disp_name,
                     rel_path: rel,
@@ -971,6 +1212,7 @@ impl WebAppState {
                     size_label: format_bytes(bytes),
                     time_label: dt.format("%m-%d %H:%M").to_string(),
                     is_hdmv_export: is_hdmv,
+                    uploaded,
                 }
             })
             .collect()

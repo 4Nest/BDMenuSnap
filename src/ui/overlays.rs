@@ -5,7 +5,8 @@
 //! 4. 快捷键速查弹窗（F1）
 
 use crate::config::{
-    CaptureMode, HdrOutputMode, HdrToneMapAlgo, HwDecodeMode, ShotNaming, ThemeMode,
+    CaptureMode, HdrOutputMode, HdrToneMapAlgo, HwDecodeMode, ImageHostProvider, ImageLinkFormat,
+    ShotNaming, ThemeMode,
 };
 use crate::disc::format_bytes;
 use crate::icons::{icon_button, icon_text_button, primary_action_button, Icon};
@@ -119,6 +120,7 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                                                     (SettingsTab::General, Icon::Camera, "常规与截图"),
                                                     (SettingsTab::Disc, Icon::Disc, "蓝光与菜单"),
                                                     (SettingsTab::Hdr, Icon::Sun, "亮度映射"),
+                                                    (SettingsTab::ImageHost, Icon::CloudUpload, "图床上传"),
                                                     (SettingsTab::Engine, Icon::Settings, "引擎与解码"),
                                                     (SettingsTab::Shortcuts, Icon::Keyboard, "外观与快捷键"),
                                                 ] {
@@ -557,6 +559,145 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                                                             .color(p.text_muted),
                                                         );
                                                     }
+                                                    SettingsTab::ImageHost => {
+                                                        setting_row(
+                                                            ui,
+                                                            p,
+                                                            "图床服务",
+                                                            Some("Pixhost 免 API Key 开箱即用；支持 ImgBB / PTPImg / Chevereto / Lsky Pro 及任意 HTTP Multipart 图床"),
+                                                            |ui| {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    for prov in ImageHostProvider::ALL {
+                                                                        ui.selectable_value(
+                                                                            &mut draft.image_host_provider,
+                                                                            prov,
+                                                                            prov.label(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                        if draft.image_host_provider.needs_endpoint() {
+                                                            setting_row(ui, p, "接口地址", None, |ui| {
+                                                                ui.add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut draft.image_host_endpoint,
+                                                                    )
+                                                                    .hint_text(
+                                                                        draft
+                                                                            .image_host_provider
+                                                                            .default_endpoint_hint(),
+                                                                    )
+                                                                    .desired_width(310.0),
+                                                                );
+                                                            });
+                                                        }
+                                                        if draft.image_host_provider.needs_api_key()
+                                                            || draft.image_host_provider == ImageHostProvider::Custom
+                                                        {
+                                                            let key_lbl = match draft.image_host_provider {
+                                                                ImageHostProvider::Lsky => "API Token",
+                                                                ImageHostProvider::Custom => "API Key",
+                                                                _ => "API Key",
+                                                            };
+                                                            let hint = if draft.image_host_provider == ImageHostProvider::Custom {
+                                                                "可选（作为 X-API-Key 发送）"
+                                                            } else {
+                                                                "填写对应图床的 API Key / Token"
+                                                            };
+                                                            setting_row(ui, p, key_lbl, None, |ui| {
+                                                                ui.add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut draft.image_host_api_key,
+                                                                    )
+                                                                    .password(true)
+                                                                    .hint_text(hint)
+                                                                    .desired_width(310.0),
+                                                                );
+                                                            });
+                                                        }
+                                                        if draft.image_host_provider == ImageHostProvider::Custom {
+                                                            setting_row(ui, p, "文件字段名", None, |ui| {
+                                                                ui.add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut draft.image_host_field_name,
+                                                                    )
+                                                                    .hint_text("file")
+                                                                    .desired_width(140.0),
+                                                                );
+                                                            });
+                                                            setting_row(
+                                                                ui,
+                                                                p,
+                                                                "自定义请求头",
+                                                                Some("如 Authorization: Bearer xxx，留空不发送"),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        egui::TextEdit::singleline(
+                                                                            &mut draft.image_host_custom_header,
+                                                                        )
+                                                                        .hint_text("Authorization: Bearer ...")
+                                                                        .desired_width(310.0),
+                                                                    );
+                                                                },
+                                                            );
+                                                            setting_row(
+                                                                ui,
+                                                                p,
+                                                                "链接 JSON 路径",
+                                                                Some("按点分路径提取链接（如 data.url），留空自动嗅探首个 https 链接"),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        egui::TextEdit::singleline(
+                                                                            &mut draft.image_host_json_path,
+                                                                        )
+                                                                        .hint_text("data.url（留空自动识别）")
+                                                                        .desired_width(240.0),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                        setting_row(
+                                                            ui,
+                                                            p,
+                                                            "复制格式",
+                                                            Some("上传成功后自动写入剪贴板的文本格式；PT 发种推荐 BBCode 缩略图或 BBCode 原图"),
+                                                            |ui| {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    for fmt in ImageLinkFormat::ALL {
+                                                                        ui.selectable_value(
+                                                                            &mut draft.image_host_link_format,
+                                                                            fmt,
+                                                                            fmt.label(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                        setting_row(
+                                                            ui,
+                                                            p,
+                                                            "HTTP 代理",
+                                                            Some("留空自动继承系统 HTTPS_PROXY / HTTP_PROXY 环境变量"),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut draft.image_host_proxy,
+                                                                    )
+                                                                    .hint_text("http://127.0.0.1:7890（可选）")
+                                                                    .desired_width(240.0),
+                                                                );
+                                                            },
+                                                        );
+                                                        setting_row(ui, p, "自动上传", None, |ui| {
+                                                            clean_checkbox(
+                                                                ui,
+                                                                p,
+                                                                &mut draft.image_host_auto_upload,
+                                                                "每次截图完成后自动上传图床并复制链接",
+                                                            );
+                                                        });
+                                                    }
                                                     SettingsTab::Engine => {
                                                         setting_row(
                                                             ui,
@@ -858,8 +999,8 @@ fn show_lightbox_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette, 
                     .inner_margin(egui::Margin::symmetric(14.0, 8.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let right_reserved = 300.0;
-                            let left_avail = (ui.available_width() - right_reserved).max(160.0);
+                            let right_reserved = 408.0;
+                            let left_avail = (ui.available_width() - right_reserved).max(140.0);
                             ui.allocate_ui_with_layout(
                                 vec2(left_avail, 28.0),
                                 Layout::left_to_right(Align::Center),
@@ -952,6 +1093,39 @@ fn show_lightbox_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette, 
                                 .clicked()
                                 {
                                     open_default_viewer(&path);
+                                }
+                                let lb_uploading = app.uploading_shots.contains(&path);
+                                let lb_uploaded = app.uploaded_shots.get(&path).cloned();
+                                let (up_ic, up_lbl, up_tip) = if lb_uploading {
+                                    (Icon::CloudUpload, "上传中...", "正在上传至图床".to_string())
+                                } else if let Some(ref u) = lb_uploaded {
+                                    (
+                                        Icon::Link,
+                                        "复制外链",
+                                        format!("已上传至 {} · 点击复制\n{}", u.provider.label(), u.direct_url),
+                                    )
+                                } else {
+                                    (
+                                        Icon::CloudUpload,
+                                        "上传图床",
+                                        format!("上传至 {} 并复制链接", app.cfg.image_host_provider.label()),
+                                    )
+                                };
+                                if icon_text_button(
+                                    ui,
+                                    p,
+                                    Some(up_ic),
+                                    up_lbl,
+                                    false,
+                                    !lb_uploading,
+                                    lb_uploaded.is_some(),
+                                    false,
+                                    &up_tip,
+                                )
+                                .clicked()
+                                {
+                                    let force = ui.input(|i| i.modifiers.shift);
+                                    app.upload_shot(path.clone(), force);
                                 }
                                 if icon_text_button(
                                     ui,

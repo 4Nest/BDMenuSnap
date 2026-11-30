@@ -171,6 +171,84 @@ pub fn install_for_vlc_dir(vlc_dir: &Path) {
     }
 }
 
+/// GPU 离屏按片源原始分辨率渲染捕获的完整合成帧（含视频 + 全部 HDMV / BD-J / PGS 叠加层）。
+#[derive(Debug)]
+pub struct NativeCapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub hdr_mapped: bool,
+}
+
+/// 根据片源编码尺寸与当前 D3D11 主视频视口宽高比计算无损原始分辨率目标画布：
+/// - 方形像素蓝光（1920×1080 / 3840×2160 / 1280×720 等）严格保持原片像素尺寸；
+/// - 非方形像素变形宽银幕（如 DVD 720×480 16:9 / 4:3）保持不降采样并按显示宽高比矫正。
+pub fn resolve_native_capture_size(req_size: (u32, u32), pic_vp: D3d11Viewport) -> (u32, u32) {
+    let vp_w = pic_vp.width.max(1.0) as f64;
+    let vp_h = pic_vp.height.max(1.0) as f64;
+    let vp_ar = vp_w / vp_h;
+
+    let (w, h) = if req_size.0 >= 16 && req_size.1 >= 16 {
+        let req_ar = req_size.0 as f64 / req_size.1 as f64;
+        if (req_ar - vp_ar).abs() / req_ar.max(0.01) <= 0.03 {
+            req_size
+        } else if vp_ar > req_ar {
+            let corr_w = ((req_size.1 as f64 * vp_ar).round() as u32).max(req_size.0);
+            ((corr_w + 1) & !1, req_size.1)
+        } else {
+            let corr_h = ((req_size.0 as f64 / vp_ar).round() as u32).max(req_size.1);
+            (req_size.0, (corr_h + 1) & !1)
+        }
+    } else if pic_vp.width >= 16.0 && pic_vp.height >= 16.0 {
+        (pic_vp.width.round() as u32, pic_vp.height.round() as u32)
+    } else {
+        (1920, 1080)
+    };
+    (w.clamp(16, 7680), h.clamp(16, 4320))
+}
+
+/// 将屏幕视口坐标中的 SPU 区域精确映射回原生分辨率目标画布（保持统一半入对齐，0 切割线）。
+#[inline]
+pub fn map_spu_viewport_to_native(
+    spu_vp: D3d11Viewport,
+    pic_vp: D3d11Viewport,
+    target_w: u32,
+    target_h: u32,
+) -> D3d11Viewport {
+    let sx = target_w as f32 / pic_vp.width.max(1.0);
+    let sy = target_h as f32 / pic_vp.height.max(1.0);
+    let x0 = ((spu_vp.top_left_x - pic_vp.top_left_x) * sx + 0.5).floor();
+    let y0 = ((spu_vp.top_left_y - pic_vp.top_left_y) * sy + 0.5).floor();
+    let x1 = ((spu_vp.top_left_x + spu_vp.width - pic_vp.top_left_x) * sx + 0.5).floor();
+    let y1 = ((spu_vp.top_left_y + spu_vp.height - pic_vp.top_left_y) * sy + 0.5).floor();
+    D3d11Viewport {
+        top_left_x: x0,
+        top_left_y: y0,
+        width: (x1 - x0).max(1.0),
+        height: (y1 - y0).max(1.0),
+        min_depth: spu_vp.min_depth,
+        max_depth: spu_vp.max_depth,
+    }
+}
+
+/// 通过 D3D11 GPU 离屏渲染捕获当前帧的完整片源原始分辨率合成画面（含视频 + 菜单/字幕图层 + 实时 HDR 映射）。
+/// 不受窗口缩放尺寸、侧边栏挤压或显示器物理分辨率限制（1080p 屏幕也可无损直出 3840×2160 真 4K 菜单截图）。
+pub fn capture_d3d11_native_rgba(
+    video_size: (u32, u32),
+    timeout: std::time::Duration,
+) -> Result<NativeCapturedFrame, String> {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        imp::capture_d3d11_native_rgba_x64(video_size, timeout)
+    }
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
+    {
+        let _ = (video_size, timeout);
+        Err("当前平台不支持 D3D11 离屏捕获".to_string())
+    }
+}
+
 /// 生成注入到 VLC HDR → SDR Pixel Shader 的 HLSL 代码片段。
 /// 使用 `register(b2)` 动态参数，支持 0 重启切换全部 5 种算法 + 任意目标亮度 + 源峰值 + 原生回退。
 pub fn rewrite_vlc_hdr_hlsl(src: &str) -> Option<String> {
@@ -511,24 +589,50 @@ mod imp {
         0x00, 0x4E, 0x7E, 0x9B, 0x2C, 0x34, 0x06, 0x41, 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89,
         0xF0,
     ];
+    /// `IID_ID3D11Device = {DB6F6DDB-AC77-4E88-8253-819DF9BBF140}`（小端 16 字节）。
+    const IID_ID3D11_DEVICE: [u8; 16] = [
+        0xDB, 0x6D, 0x6F, 0xDB, 0x77, 0xAC, 0x88, 0x4E, 0x82, 0x53, 0x81, 0x9D, 0xF9, 0xBB, 0xF1,
+        0x40,
+    ];
+    /// `IID_ID3D11DeviceContext = {C0BFA96C-E089-44FB-8EAF-26F8796190DA}`（小端 16 字节）。
+    const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [
+        0x6C, 0xA9, 0xBF, 0xC0, 0x89, 0xE0, 0xFB, 0x44, 0x8E, 0xAF, 0x26, 0xF8, 0x79, 0x61, 0x90,
+        0xDA,
+    ];
 
-    // COM vtable 索引（Windows D3D11 x64 标准 ABI）
+    // COM vtable 索引（经 Windows 11 SDK d3d11.h 精确核验，x64 标准 ABI）
     const QUERY_INTERFACE_SLOT: usize = 0;
+    const IUNKNOWN_RELEASE_SLOT: usize = 2;
     const DEV_CREATE_BUFFER_SLOT: usize = 3;
+    const DEV_CREATE_TEXTURE2D_SLOT: usize = 5;
+    const DEV_CREATE_RTV_SLOT: usize = 9;
     const DEV_CREATE_PIXEL_SHADER_SLOT: usize = 15;
+    const CTX_GET_DEVICE_SLOT: usize = 3;
     const CTX_PS_SET_SHADER_SLOT: usize = 9;
+    const CTX_DRAW_INDEXED_SLOT: usize = 12;
     const CTX_MAP_SLOT: usize = 14;
     const CTX_UNMAP_SLOT: usize = 15;
     const CTX_PS_SET_CONSTANT_BUFFERS_SLOT: usize = 16;
+    const CTX_OM_SET_RENDER_TARGETS_SLOT: usize = 33;
     const CTX_RS_SET_VIEWPORTS_SLOT: usize = 44;
+    const CTX_COPY_RESOURCE_SLOT: usize = 47;
+    const CTX_CLEAR_RTV_SLOT: usize = 50;
+    const CTX_OM_GET_RENDER_TARGETS_SLOT: usize = 89;
+    const CTX_RS_GET_VIEWPORTS_SLOT: usize = 95;
     const MT_SET_PROTECTED_SLOT: usize = 5;
     const BLOB_GET_PTR_SLOT: usize = 3;
     const BLOB_GET_SIZE_SLOT: usize = 4;
 
+    const D3D11_USAGE_DEFAULT: u32 = 0;
     const D3D11_USAGE_DYNAMIC: u32 = 2;
+    const D3D11_USAGE_STAGING: u32 = 3;
     const D3D11_BIND_CONSTANT_BUFFER: u32 = 4;
+    const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
     const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
+    const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
+    const D3D11_MAP_READ: u32 = 1;
     const D3D11_MAP_WRITE_DISCARD: u32 = 4;
+    const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 
     /// Pixel Shader 分类编码（用于无锁 `PS_TABLE`）
     const PS_TAG_SDR_VIDEO: u8 = 1;
@@ -537,6 +641,44 @@ mod imp {
     const PS_TAG_HDR_PQ_PASSTHRU: u8 = 4;
     const PS_TAG_HDR_HLG_PASSTHRU: u8 = 5;
     const PS_TAG_SPU_INJECTED: u8 = 6;
+    const PS_TAG_SPU_GENERIC: u8 = 7;
+
+    #[inline]
+    fn is_video_ps_tag(tag: u8) -> bool {
+        matches!(
+            tag,
+            PS_TAG_SDR_VIDEO
+                | PS_TAG_HDR_PQ_INJECTED
+                | PS_TAG_HDR_HLG_INJECTED
+                | PS_TAG_HDR_PQ_PASSTHRU
+                | PS_TAG_HDR_HLG_PASSTHRU
+        )
+    }
+
+    #[inline]
+    fn is_spu_ps_tag(tag: u8) -> bool {
+        matches!(tag, PS_TAG_SPU_INJECTED | PS_TAG_SPU_GENERIC)
+    }
+
+    #[repr(C)]
+    struct DxgiSampleDesc {
+        count: u32,
+        quality: u32,
+    }
+
+    #[repr(C)]
+    struct D3d11Texture2dDesc {
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_size: u32,
+        format: u32,
+        sample_desc: DxgiSampleDesc,
+        usage: u32,
+        bind_flags: u32,
+        cpu_access_flags: u32,
+        misc_flags: u32,
+    }
 
     #[repr(C)]
     struct D3d11BufferDesc {
@@ -620,16 +762,129 @@ mod imp {
     type FnSetMultithreadProtected = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
     type FnBlobGetPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
     type FnBlobGetSize = unsafe extern "system" fn(*mut c_void) -> usize;
+    type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+    type FnGetDevice = unsafe extern "system" fn(*mut c_void, *mut *mut c_void);
+    type FnCreateTexture2D = unsafe extern "system" fn(
+        *mut c_void,
+        *const D3d11Texture2dDesc,
+        *const D3d11SubresourceData,
+        *mut *mut c_void,
+    ) -> i32;
+    type FnCreateRtv = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> i32;
+    type FnDrawIndexed = unsafe extern "system" fn(*mut c_void, u32, u32, i32);
+    type FnOmSetRenderTargets =
+        unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void);
+    type FnOmGetRenderTargets =
+        unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut *mut c_void);
+    type FnRsGetViewports = unsafe extern "system" fn(*mut c_void, *mut u32, *mut D3d11Viewport);
+    type FnCopyResource = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+    type FnClearRtv = unsafe extern "system" fn(*mut c_void, *mut c_void, *const [f32; 4]);
 
-    // ---- 无锁热路径表 1：ID3D11DeviceContext* -> (vt, orig_rs, orig_ps_set, hdr_cb, cb_ver) ----
+    #[inline]
+    unsafe fn com_release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let vt = *(obj as *const usize);
+            if vt != 0 {
+                let addr = *((vt as *const usize).add(IUNKNOWN_RELEASE_SLOT));
+                if addr != 0 {
+                    let f: FnRelease = std::mem::transmute(addr);
+                    f(obj);
+                }
+            }
+        }
+    }
+
+    // ---- 离屏原生分辨率合成捕获状态（仅在按下截图瞬间激活，平时单次原子读 0 开销）----
+    const CAP_IDLE: u8 = 0;
+    const CAP_ARMED: u8 = 1;
+    const CAP_RECORDING: u8 = 2;
+
+    static CAPTURE_STAGE: AtomicU8 = AtomicU8::new(CAP_IDLE);
+
+    struct NativeCaptureSession {
+        req_size: (u32, u32),
+        target_w: u32,
+        target_h: u32,
+        hdr_mapped: bool,
+        rec_ctx: usize,
+        rec_pic_vp: D3d11Viewport,
+        rt_tex: usize,
+        rtv: usize,
+        staging_tex: usize,
+        tx: Option<std::sync::mpsc::Sender<Result<NativeCapturedFrame, String>>>,
+    }
+
+    impl NativeCaptureSession {
+        fn new() -> Self {
+            Self {
+                req_size: (0, 0),
+                target_w: 0,
+                target_h: 0,
+                hdr_mapped: false,
+                rec_ctx: 0,
+                rec_pic_vp: D3d11Viewport {
+                    top_left_x: 0.0,
+                    top_left_y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                rt_tex: 0,
+                rtv: 0,
+                staging_tex: 0,
+                tx: None,
+            }
+        }
+
+        unsafe fn release_gpu_resources(&mut self) {
+            if self.rtv != 0 {
+                com_release(self.rtv as *mut c_void);
+                self.rtv = 0;
+            }
+            if self.rt_tex != 0 {
+                com_release(self.rt_tex as *mut c_void);
+                self.rt_tex = 0;
+            }
+            if self.staging_tex != 0 {
+                com_release(self.staging_tex as *mut c_void);
+                self.staging_tex = 0;
+            }
+            self.rec_ctx = 0;
+        }
+    }
+
+    fn capture_session() -> &'static Mutex<NativeCaptureSession> {
+        static CELL: OnceLock<Mutex<NativeCaptureSession>> = OnceLock::new();
+        CELL.get_or_init(|| Mutex::new(NativeCaptureSession::new()))
+    }
+
+    fn capture_call_lock() -> &'static Mutex<()> {
+        static CELL: OnceLock<Mutex<()>> = OnceLock::new();
+        CELL.get_or_init(|| Mutex::new(()))
+    }
+
+    // ---- 无锁热路径表 1：ID3D11DeviceContext* -> vtable 原始函数与当前渲染帧状态 ----
     const CTX_SLOTS: usize = 32;
     struct CtxEntry {
         ctx_ptr: AtomicUsize,
         vt: AtomicUsize,
         orig_rs: AtomicUsize,
         orig_ps_set: AtomicUsize,
+        orig_draw_indexed: AtomicUsize,
+        orig_clear_rtv: AtomicUsize,
         hdr_cb: AtomicUsize,
         cb_ver: AtomicU64,
+        last_ps_tag: AtomicU8,
+        vp_x_bits: AtomicU32,
+        vp_y_bits: AtomicU32,
+        vp_w_bits: AtomicU32,
+        vp_h_bits: AtomicU32,
     }
     impl CtxEntry {
         const fn new() -> Self {
@@ -638,8 +893,35 @@ mod imp {
                 vt: AtomicUsize::new(0),
                 orig_rs: AtomicUsize::new(0),
                 orig_ps_set: AtomicUsize::new(0),
+                orig_draw_indexed: AtomicUsize::new(0),
+                orig_clear_rtv: AtomicUsize::new(0),
                 hdr_cb: AtomicUsize::new(0),
                 cb_ver: AtomicU64::new(0),
+                last_ps_tag: AtomicU8::new(0),
+                vp_x_bits: AtomicU32::new(0),
+                vp_y_bits: AtomicU32::new(0),
+                vp_w_bits: AtomicU32::new(0),
+                vp_h_bits: AtomicU32::new(0),
+            }
+        }
+
+        #[inline]
+        fn store_vp(&self, vp: &D3d11Viewport) {
+            self.vp_x_bits.store(vp.top_left_x.to_bits(), Ordering::Relaxed);
+            self.vp_y_bits.store(vp.top_left_y.to_bits(), Ordering::Relaxed);
+            self.vp_w_bits.store(vp.width.to_bits(), Ordering::Relaxed);
+            self.vp_h_bits.store(vp.height.to_bits(), Ordering::Relaxed);
+        }
+
+        #[inline]
+        fn load_vp(&self) -> D3d11Viewport {
+            D3d11Viewport {
+                top_left_x: f32::from_bits(self.vp_x_bits.load(Ordering::Relaxed)),
+                top_left_y: f32::from_bits(self.vp_y_bits.load(Ordering::Relaxed)),
+                width: f32::from_bits(self.vp_w_bits.load(Ordering::Relaxed)),
+                height: f32::from_bits(self.vp_h_bits.load(Ordering::Relaxed)),
+                min_depth: 0.0,
+                max_depth: 1.0,
             }
         }
     }
@@ -708,7 +990,9 @@ mod imp {
             let src = &*p_fmt_src;
             let dst_area = (dst.i_visible_width as u64).saturating_mul(dst.i_visible_height as u64);
             let src_area = (src.i_visible_width as u64).saturating_mul(src.i_visible_height as u64);
-            if src_area > 0 && dst_area > src_area {
+            // 1) 高分屏放大防裂隙；2) HD/FHD/UHD 蓝光小窗播放也始终保留 1:1 原始 SPU 纹理，
+            //    避免 VLC CPU 定点缩放把 1080p/4K 菜单按钮缩糊，保证离屏原生分辨率截图像素级锐利。
+            if src_area > 0 && (dst_area > src_area || src_area >= 1280 * 720) {
                 p_fmt_dst = p_fmt_src;
             }
         }
@@ -807,6 +1091,7 @@ mod imp {
         orig_qi: HashMap<usize, usize>,
         orig_set_mt: HashMap<usize, usize>,
         orig_create_ps: HashMap<usize, usize>,
+        orig_create_rtv: HashMap<usize, usize>,
         /// 近期编译好的字节码 (ptr, size) -> PS_TAG_*
         recent_blobs: Vec<(usize, usize, u8)>,
     }
@@ -828,6 +1113,9 @@ mod imp {
         CTX_TABLE[idx].hdr_cb.store(0, Ordering::Relaxed);
         CTX_TABLE[idx].orig_rs.store(0, Ordering::Relaxed);
         CTX_TABLE[idx].orig_ps_set.store(0, Ordering::Relaxed);
+        CTX_TABLE[idx].orig_draw_indexed.store(0, Ordering::Relaxed);
+        CTX_TABLE[idx].orig_clear_rtv.store(0, Ordering::Relaxed);
+        CTX_TABLE[idx].last_ps_tag.store(0, Ordering::Relaxed);
         CTX_TABLE[idx].vt.store(vt, Ordering::Relaxed);
         CTX_TABLE[idx].ctx_ptr.store(ctx_ptr, Ordering::Release);
         idx
@@ -848,9 +1136,11 @@ mod imp {
         None
     }
 
-    fn find_orig_for_shared_vt(vt: usize) -> (usize, usize) {
+    fn find_orig_for_shared_vt(vt: usize) -> (usize, usize, usize, usize) {
         let mut rs = 0;
         let mut ps = 0;
+        let mut di = 0;
+        let mut cl = 0;
         for slot in &CTX_TABLE {
             if slot.vt.load(Ordering::Acquire) == vt {
                 if rs == 0 {
@@ -859,12 +1149,18 @@ mod imp {
                 if ps == 0 {
                     ps = slot.orig_ps_set.load(Ordering::Acquire);
                 }
-                if rs != 0 && ps != 0 {
+                if di == 0 {
+                    di = slot.orig_draw_indexed.load(Ordering::Acquire);
+                }
+                if cl == 0 {
+                    cl = slot.orig_clear_rtv.load(Ordering::Acquire);
+                }
+                if rs != 0 && ps != 0 && di != 0 && cl != 0 {
                     break;
                 }
             }
         }
-        (rs, ps)
+        (rs, ps, di, cl)
     }
 
     fn register_ps_tag(ps_ptr: usize, tag: u8) {
@@ -951,7 +1247,8 @@ mod imp {
         }
     }
 
-    /// 挂钩 `ID3D11Device::CreatePixelShader` (slot 15)，兼容 `SetMultithreadProtected` / `VideoContext` 切换内联 vtable。
+    /// 挂钩 `ID3D11Device::CreatePixelShader` (slot 15) 与 `CreateRenderTargetView` (slot 9)，
+    /// 兼容 `SetMultithreadProtected` / `CreateSwapChain` / `VideoContext` 切换内联 vtable。
     unsafe fn patch_device_create_ps(dev_ptr: *mut c_void, st: &mut ColdState) {
         if dev_ptr.is_null() {
             return;
@@ -966,6 +1263,13 @@ mod imp {
         if cur_ps != 0 && cur_ps != hook_cps {
             st.orig_create_ps.insert(dev_vt, cur_ps);
             let _ = patch_ptr_slot(ps_slot, hook_cps);
+        }
+        let rtv_slot = (dev_vt as *mut usize).add(DEV_CREATE_RTV_SLOT);
+        let cur_rtv = std::ptr::read_volatile(rtv_slot);
+        let hook_rtv = hooked_create_rtv as *const () as usize;
+        if cur_rtv != 0 && cur_rtv != hook_rtv {
+            st.orig_create_rtv.insert(dev_vt, cur_rtv);
+            let _ = patch_ptr_slot(rtv_slot, hook_rtv);
         }
         patch_obj_qi(dev_ptr, st);
     }
@@ -995,7 +1299,7 @@ mod imp {
             CTX_TABLE[idx].orig_rs.store(cur_rs, Ordering::Release);
             let _ = patch_ptr_slot(rs_slot, hook_rs);
         } else if cur_rs == hook_rs && CTX_TABLE[idx].orig_rs.load(Ordering::Acquire) == 0 {
-            let (shared_rs, _) = find_orig_for_shared_vt(vt);
+            let (shared_rs, _, _, _) = find_orig_for_shared_vt(vt);
             if shared_rs != 0 {
                 CTX_TABLE[idx].orig_rs.store(shared_rs, Ordering::Release);
             }
@@ -1009,9 +1313,37 @@ mod imp {
             CTX_TABLE[idx].orig_ps_set.store(cur_ps, Ordering::Release);
             let _ = patch_ptr_slot(ps_slot, hook_ps);
         } else if cur_ps == hook_ps && CTX_TABLE[idx].orig_ps_set.load(Ordering::Acquire) == 0 {
-            let (_, shared_ps) = find_orig_for_shared_vt(vt);
+            let (_, shared_ps, _, _) = find_orig_for_shared_vt(vt);
             if shared_ps != 0 {
                 CTX_TABLE[idx].orig_ps_set.store(shared_ps, Ordering::Release);
+            }
+        }
+
+        // 3) DrawIndexed (slot 12) — 按需原生分辨率离屏渲染捕获
+        let di_slot = (vt as *mut usize).add(CTX_DRAW_INDEXED_SLOT);
+        let cur_di = std::ptr::read_volatile(di_slot);
+        let hook_di = hooked_draw_indexed as *const () as usize;
+        if cur_di != 0 && cur_di != hook_di {
+            CTX_TABLE[idx].orig_draw_indexed.store(cur_di, Ordering::Release);
+            let _ = patch_ptr_slot(di_slot, hook_di);
+        } else if cur_di == hook_di && CTX_TABLE[idx].orig_draw_indexed.load(Ordering::Acquire) == 0 {
+            let (_, _, shared_di, _) = find_orig_for_shared_vt(vt);
+            if shared_di != 0 {
+                CTX_TABLE[idx].orig_draw_indexed.store(shared_di, Ordering::Release);
+            }
+        }
+
+        // 4) ClearRenderTargetView (slot 50) — 帧边界封帧读回触发点
+        let cl_slot = (vt as *mut usize).add(CTX_CLEAR_RTV_SLOT);
+        let cur_cl = std::ptr::read_volatile(cl_slot);
+        let hook_cl = hooked_clear_rtv as *const () as usize;
+        if cur_cl != 0 && cur_cl != hook_cl {
+            CTX_TABLE[idx].orig_clear_rtv.store(cur_cl, Ordering::Release);
+            let _ = patch_ptr_slot(cl_slot, hook_cl);
+        } else if cur_cl == hook_cl && CTX_TABLE[idx].orig_clear_rtv.load(Ordering::Acquire) == 0 {
+            let (_, _, _, shared_cl) = find_orig_for_shared_vt(vt);
+            if shared_cl != 0 {
+                CTX_TABLE[idx].orig_clear_rtv.store(shared_cl, Ordering::Release);
             }
         }
     }
@@ -1030,6 +1362,25 @@ mod imp {
             if dev != 0 {
                 patch_device_create_ps(dev as *mut c_void, st);
             }
+        }
+    }
+
+    /// 仅在截图激活窗口期内，检查并重挂被 Windows 11 d3d11.dll 动态 fast-path 覆写的 DrawIndexed (12) / ClearRTV (50)。
+    #[inline]
+    unsafe fn ensure_capture_draw_hooks(vt: usize, entry: &CtxEntry) {
+        let di_slot = (vt as *mut usize).add(CTX_DRAW_INDEXED_SLOT);
+        let cur_di = std::ptr::read_volatile(di_slot);
+        let hook_di = hooked_draw_indexed as *const () as usize;
+        if cur_di != 0 && cur_di != hook_di {
+            entry.orig_draw_indexed.store(cur_di, Ordering::Release);
+            let _ = patch_ptr_slot(di_slot, hook_di);
+        }
+        let cl_slot = (vt as *mut usize).add(CTX_CLEAR_RTV_SLOT);
+        let cur_cl = std::ptr::read_volatile(cl_slot);
+        let hook_cl = hooked_clear_rtv as *const () as usize;
+        if cur_cl != 0 && cur_cl != hook_cl {
+            entry.orig_clear_rtv.store(cur_cl, Ordering::Release);
+            let _ = patch_ptr_slot(cl_slot, hook_cl);
         }
     }
 
@@ -1053,12 +1404,393 @@ mod imp {
         let orig: FnRsSetViewports = std::mem::transmute(orig_addr);
         if num_viewports == 1 && !p_viewports.is_null() {
             let vp = *p_viewports;
+            entry.store_vp(&vp);
             if let Some(snapped) = snap_viewport(&vp) {
                 orig(this, 1, &snapped);
+                if CAPTURE_STAGE.load(Ordering::Acquire) != CAP_IDLE {
+                    ensure_capture_draw_hooks(vt, entry);
+                }
                 return;
             }
         }
         orig(this, num_viewports, p_viewports);
+        if CAPTURE_STAGE.load(Ordering::Acquire) != CAP_IDLE {
+            ensure_capture_draw_hooks(vt, entry);
+        }
+    }
+
+    /// 封帧读回：把离屏原生分辨率渲染目标拷贝至 Staging 纹理并转 RGBA8 交付给等待线程。
+    unsafe fn finalize_native_capture(this: *mut c_void, vt: usize) {
+        let Ok(mut sess) = capture_session().lock() else {
+            return;
+        };
+        if CAPTURE_STAGE.load(Ordering::Acquire) != CAP_RECORDING {
+            if sess.rt_tex != 0 || sess.rtv != 0 || sess.staging_tex != 0 {
+                sess.release_gpu_resources();
+            }
+            return;
+        }
+        if sess.rec_ctx != this as usize || sess.rt_tex == 0 || sess.staging_tex == 0 {
+            return;
+        }
+
+        let copy_addr = *((vt as *const usize).add(CTX_COPY_RESOURCE_SLOT));
+        let map_addr = *((vt as *const usize).add(CTX_MAP_SLOT));
+        let unmap_addr = *((vt as *const usize).add(CTX_UNMAP_SLOT));
+        let w = sess.target_w;
+        let h = sess.target_h;
+        let hdr_mapped = sess.hdr_mapped;
+
+        let result = if copy_addr != 0 && map_addr != 0 && unmap_addr != 0 && w > 0 && h > 0 {
+            let fn_copy: FnCopyResource = std::mem::transmute(copy_addr);
+            let fn_map: FnMap = std::mem::transmute(map_addr);
+            let fn_unmap: FnUnmap = std::mem::transmute(unmap_addr);
+            fn_copy(
+                this,
+                sess.staging_tex as *mut c_void,
+                sess.rt_tex as *mut c_void,
+            );
+            let mut mapped = D3d11MappedSubresource {
+                p_data: std::ptr::null_mut(),
+                row_pitch: 0,
+                depth_pitch: 0,
+            };
+            let hr = fn_map(
+                this,
+                sess.staging_tex as *mut c_void,
+                0,
+                D3D11_MAP_READ,
+                0,
+                &mut mapped,
+            );
+            if hr == 0 && !mapped.p_data.is_null() {
+                let row_pitch = mapped.row_pitch as usize;
+                let row_bytes = (w as usize) * 4;
+                let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                if row_pitch >= row_bytes {
+                    for y in 0..h as usize {
+                        let src = std::slice::from_raw_parts(
+                            (mapped.p_data as *const u8).add(y * row_pitch),
+                            row_bytes,
+                        );
+                        let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+                        for x in 0..w as usize {
+                            let o = x * 4;
+                            dst[o] = src[o + 2];
+                            dst[o + 1] = src[o + 1];
+                            dst[o + 2] = src[o];
+                            dst[o + 3] = 255;
+                        }
+                    }
+                    fn_unmap(this, sess.staging_tex as *mut c_void, 0);
+                    Ok(NativeCapturedFrame {
+                        width: w,
+                        height: h,
+                        rgba,
+                        hdr_mapped,
+                    })
+                } else {
+                    fn_unmap(this, sess.staging_tex as *mut c_void, 0);
+                    Err("D3D11 Staging 纹理行步幅异常".to_string())
+                }
+            } else {
+                Err(format!("D3D11 Map 读回失败 (0x{hr:08X})"))
+            }
+        } else {
+            Err("D3D11 读回函数不可用".to_string())
+        };
+
+        sess.release_gpu_resources();
+        CAPTURE_STAGE.store(CAP_IDLE, Ordering::Release);
+        if let Some(tx) = sess.tx.take() {
+            let _ = tx.send(result);
+        }
+    }
+
+    /// 热路径：`ID3D11DeviceContext::ClearRenderTargetView` 代理（平时仅 1 次原子读直通）。
+    unsafe extern "system" fn hooked_clear_rtv(
+        this: *mut c_void,
+        p_rtv: *mut c_void,
+        color_rgba: *const [f32; 4],
+    ) {
+        if this.is_null() {
+            return;
+        }
+        let vt = *(this as *const usize);
+        let Some(entry) = lookup_ctx_slot(this as usize, vt) else {
+            return;
+        };
+        let orig_addr = entry.orig_clear_rtv.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return;
+        }
+        if CAPTURE_STAGE.load(Ordering::Acquire) == CAP_RECORDING {
+            finalize_native_capture(this, vt);
+        }
+        let orig: FnClearRtv = std::mem::transmute(orig_addr);
+        orig(this, p_rtv, color_rgba);
+    }
+
+    /// 热路径：`ID3D11DeviceContext::DrawIndexed` 代理（平时仅 1 次原子读 0 开销直通；
+    /// 截图瞬间同步把当前主视频与全部 SPU 菜单图层按片源原始分辨率渲染到离屏 RTV）。
+    unsafe extern "system" fn hooked_draw_indexed(
+        this: *mut c_void,
+        index_count: u32,
+        start_index_location: u32,
+        base_vertex_location: i32,
+    ) {
+        if this.is_null() {
+            return;
+        }
+        let vt = *(this as *const usize);
+        let Some(entry) = lookup_ctx_slot(this as usize, vt) else {
+            return;
+        };
+        let orig_addr = entry.orig_draw_indexed.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return;
+        }
+        let orig_di: FnDrawIndexed = std::mem::transmute(orig_addr);
+
+        let stage = CAPTURE_STAGE.load(Ordering::Acquire);
+        if stage == CAP_IDLE || index_count != 6 {
+            orig_di(this, index_count, start_index_location, base_vertex_location);
+            return;
+        }
+
+        // 先无干扰完成正常屏幕绘制
+        orig_di(this, index_count, start_index_location, base_vertex_location);
+
+        let tag = entry.last_ps_tag.load(Ordering::Relaxed);
+
+        // 若正处于录制态且迎来下一帧主视频，先封帧读回上一帧完整结果
+        if stage == CAP_RECORDING && is_video_ps_tag(tag) {
+            finalize_native_capture(this, vt);
+            return;
+        }
+
+        let orig_rs_addr = entry.orig_rs.load(Ordering::Acquire);
+        let orig_cl_addr = entry.orig_clear_rtv.load(Ordering::Acquire);
+        let om_get_addr = *((vt as *const usize).add(CTX_OM_GET_RENDER_TARGETS_SLOT));
+        let om_set_addr = *((vt as *const usize).add(CTX_OM_SET_RENDER_TARGETS_SLOT));
+        let rs_get_addr = *((vt as *const usize).add(CTX_RS_GET_VIEWPORTS_SLOT));
+        if orig_rs_addr == 0
+            || orig_cl_addr == 0
+            || om_get_addr == 0
+            || om_set_addr == 0
+            || rs_get_addr == 0
+        {
+            return;
+        }
+        let orig_rs: FnRsSetViewports = std::mem::transmute(orig_rs_addr);
+        let orig_cl: FnClearRtv = std::mem::transmute(orig_cl_addr);
+        let fn_om_get: FnOmGetRenderTargets = std::mem::transmute(om_get_addr);
+        let fn_om_set: FnOmSetRenderTargets = std::mem::transmute(om_set_addr);
+        let fn_rs_get: FnRsGetViewports = std::mem::transmute(rs_get_addr);
+
+        if stage == CAP_ARMED && is_video_ps_tag(tag) {
+            let Ok(mut sess) = capture_session().lock() else {
+                return;
+            };
+            if CAPTURE_STAGE.load(Ordering::Acquire) != CAP_ARMED || sess.tx.is_none() {
+                return;
+            }
+            sess.release_gpu_resources();
+
+            let mut pic_vp = entry.load_vp();
+            if pic_vp.width < 2.0 || pic_vp.height < 2.0 {
+                let mut n = 1u32;
+                fn_rs_get(this, &mut n, &mut pic_vp);
+            }
+            let (tw, th) = resolve_native_capture_size(sess.req_size, pic_vp);
+
+            // 获取关联的 ID3D11Device 并创建本帧专用离屏 RT + Staging 纹理
+            let get_dev_addr = *((vt as *const usize).add(CTX_GET_DEVICE_SLOT));
+            if get_dev_addr == 0 {
+                return;
+            }
+            let fn_get_dev: FnGetDevice = std::mem::transmute(get_dev_addr);
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            fn_get_dev(this, &mut dev);
+            if dev.is_null() {
+                return;
+            }
+            let dev_vt = *(dev as *const usize);
+            let create_tex_addr = *((dev_vt as *const usize).add(DEV_CREATE_TEXTURE2D_SLOT));
+            let raw_rtv_addr = *((dev_vt as *const usize).add(DEV_CREATE_RTV_SLOT));
+            let hook_rtv_addr = hooked_create_rtv as *const () as usize;
+            let create_rtv_addr = if raw_rtv_addr == hook_rtv_addr {
+                cold_state()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.orig_create_rtv.get(&dev_vt).copied())
+                    .unwrap_or(0)
+            } else {
+                raw_rtv_addr
+            };
+            if create_tex_addr == 0 || create_rtv_addr == 0 {
+                com_release(dev);
+                return;
+            }
+            let fn_create_tex: FnCreateTexture2D = std::mem::transmute(create_tex_addr);
+            let fn_create_rtv: FnCreateRtv = std::mem::transmute(create_rtv_addr);
+
+            let rt_desc = D3d11Texture2dDesc {
+                width: tw,
+                height: th,
+                mip_levels: 1,
+                array_size: 1,
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let stg_desc = D3d11Texture2dDesc {
+                width: tw,
+                height: th,
+                mip_levels: 1,
+                array_size: 1,
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
+                usage: D3D11_USAGE_STAGING,
+                bind_flags: 0,
+                cpu_access_flags: D3D11_CPU_ACCESS_READ,
+                misc_flags: 0,
+            };
+
+            let mut rt_tex: *mut c_void = std::ptr::null_mut();
+            let mut rtv: *mut c_void = std::ptr::null_mut();
+            let mut staging_tex: *mut c_void = std::ptr::null_mut();
+            let ok = fn_create_tex(dev, &rt_desc, std::ptr::null(), &mut rt_tex) == 0
+                && !rt_tex.is_null()
+                && fn_create_rtv(dev, rt_tex, std::ptr::null(), &mut rtv) == 0
+                && !rtv.is_null()
+                && fn_create_tex(dev, &stg_desc, std::ptr::null(), &mut staging_tex) == 0
+                && !staging_tex.is_null();
+            com_release(dev);
+            if !ok {
+                com_release(rtv);
+                com_release(rt_tex);
+                com_release(staging_tex);
+                return;
+            }
+
+            // 保存当前 OM/RS 状态，切至原分辨率离屏 RTV 绘制主视频后立刻还原
+            let mut old_rtv: *mut c_void = std::ptr::null_mut();
+            let mut old_dsv: *mut c_void = std::ptr::null_mut();
+            fn_om_get(this, 1, &mut old_rtv, &mut old_dsv);
+            let mut old_vp_cnt = 1u32;
+            let mut old_vp = pic_vp;
+            fn_rs_get(this, &mut old_vp_cnt, &mut old_vp);
+
+            let full_vp = D3d11Viewport {
+                top_left_x: 0.0,
+                top_left_y: 0.0,
+                width: tw as f32,
+                height: th as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let black = [0.0f32, 0.0, 0.0, 1.0];
+            fn_om_set(this, 1, &rtv, std::ptr::null_mut());
+            orig_cl(this, rtv, &black);
+            orig_rs(this, 1, &full_vp);
+            orig_di(this, index_count, start_index_location, base_vertex_location);
+
+            fn_om_set(this, 1, &old_rtv, old_dsv);
+            if old_vp_cnt > 0 {
+                orig_rs(this, 1, &old_vp);
+            }
+            com_release(old_rtv);
+            com_release(old_dsv);
+
+            sess.target_w = tw;
+            sess.target_h = th;
+            sess.hdr_mapped =
+                matches!(tag, PS_TAG_HDR_PQ_INJECTED | PS_TAG_HDR_HLG_INJECTED);
+            sess.rec_ctx = this as usize;
+            sess.rec_pic_vp = pic_vp;
+            sess.rt_tex = rt_tex as usize;
+            sess.rtv = rtv as usize;
+            sess.staging_tex = staging_tex as usize;
+            CAPTURE_STAGE.store(CAP_RECORDING, Ordering::Release);
+            return;
+        }
+
+        if stage == CAP_RECORDING && is_spu_ps_tag(tag) {
+            let Ok(sess) = capture_session().lock() else {
+                return;
+            };
+            if CAPTURE_STAGE.load(Ordering::Acquire) != CAP_RECORDING
+                || sess.rec_ctx != this as usize
+                || sess.rtv == 0
+            {
+                return;
+            }
+            let rtv = sess.rtv as *mut c_void;
+            let spu_vp = entry.load_vp();
+            let mapped_vp = map_spu_viewport_to_native(
+                spu_vp,
+                sess.rec_pic_vp,
+                sess.target_w,
+                sess.target_h,
+            );
+
+            let mut old_rtv: *mut c_void = std::ptr::null_mut();
+            let mut old_dsv: *mut c_void = std::ptr::null_mut();
+            fn_om_get(this, 1, &mut old_rtv, &mut old_dsv);
+            let mut old_vp_cnt = 1u32;
+            let mut old_vp = spu_vp;
+            fn_rs_get(this, &mut old_vp_cnt, &mut old_vp);
+
+            fn_om_set(this, 1, &rtv, std::ptr::null_mut());
+            orig_rs(this, 1, &mapped_vp);
+            orig_di(this, index_count, start_index_location, base_vertex_location);
+
+            fn_om_set(this, 1, &old_rtv, old_dsv);
+            if old_vp_cnt > 0 {
+                orig_rs(this, 1, &old_vp);
+            }
+            com_release(old_rtv);
+            com_release(old_dsv);
+        }
+    }
+
+    pub fn capture_d3d11_native_rgba_x64(
+        video_size: (u32, u32),
+        timeout: std::time::Duration,
+    ) -> Result<NativeCapturedFrame, String> {
+        let _guard = capture_call_lock()
+            .lock()
+            .map_err(|_| "D3D11 截图锁异常".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut sess = capture_session()
+                .lock()
+                .map_err(|_| "D3D11 捕获状态锁异常".to_string())?;
+            unsafe {
+                sess.release_gpu_resources();
+            }
+            sess.req_size = video_size;
+            sess.tx = Some(tx);
+            CAPTURE_STAGE.store(CAP_ARMED, Ordering::Release);
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(_) => {
+                CAPTURE_STAGE.store(CAP_IDLE, Ordering::Release);
+                if let Ok(mut sess) = capture_session().lock() {
+                    sess.tx = None;
+                    unsafe {
+                        sess.release_gpu_resources();
+                    }
+                }
+                Err("等待 D3D11 原生分辨率渲染帧超时".to_string())
+            }
+        }
     }
 
     #[inline]
@@ -1120,6 +1852,7 @@ mod imp {
         orig(this, p_pixel_shader, pp_class_instances, num_class_instances);
 
         let tag = lookup_ps_tag(p_pixel_shader as usize);
+        entry.last_ps_tag.store(tag, Ordering::Relaxed);
         match tag {
             PS_TAG_SDR_VIDEO => {
                 ACTIVE_HDR_KIND.store(0, Ordering::Relaxed);
@@ -1186,7 +1919,9 @@ mod imp {
                         let is_pq = src_str.contains("ST2084_m1");
                         let is_hlg = src_str.contains("inverse_HLG(rgb.");
                         let is_hdr_to_sdr = src_str.contains("HABLE_DIV") && (is_pq || is_hlg);
-                        let is_video_plane = src_str.contains("shaderTexture[1]");
+                        let is_video_plane = src_str.contains("shaderTexture[1]")
+                            || src_str.contains("sample.a  = 1")
+                            || src_str.contains("sample.a = 1");
 
                         if is_hdr_to_sdr {
                             if let Some(patched) = rewrite_vlc_hdr_hlsl(src_str) {
@@ -1238,6 +1973,8 @@ mod imp {
                                 used_patched = true;
                                 detected_tag = PS_TAG_SPU_INJECTED;
                             }
+                        } else if src_str.contains("shaderTexture[0].Sample") {
+                            detected_tag = PS_TAG_SPU_GENERIC;
                         }
                     }
                 }
@@ -1333,13 +2070,66 @@ mod imp {
         hr
     }
 
+    /// 冷路径：`ID3D11Device::CreateRenderTargetView` 代理。
+    /// VLC 在 `CreateSwapChain` 后必定紧接调用此方法绑定 BackBuffer RTV，
+    /// 此处立即重挂可捕获 Windows 11 `CreateSwapChain` 延迟覆写的多线程 Context vtable。
+    unsafe extern "system" fn hooked_create_rtv(
+        this: *mut c_void,
+        p_resource: *mut c_void,
+        p_desc: *const c_void,
+        pp_rt_view: *mut *mut c_void,
+    ) -> i32 {
+        let orig_addr = {
+            let vt = *(this as *const usize);
+            cold_state()
+                .lock()
+                .ok()
+                .and_then(|g| g.orig_create_rtv.get(&vt).copied())
+        };
+        let Some(addr) = orig_addr else {
+            return -2147467259; // E_FAIL
+        };
+        let orig: FnCreateRtv = std::mem::transmute(addr);
+        let hr = orig(this, p_resource, p_desc, pp_rt_view);
+        if hr == 0 {
+            if let Ok(mut st) = cold_state().lock() {
+                let ctx_opt = st.dev_to_ctx.get(&(this as usize)).copied();
+                rearm_dev_and_ctx(Some(this as usize), ctx_opt, &mut st);
+            }
+        }
+        hr
+    }
+
+    /// 通过 COM QueryInterface 从 `ID3D10Multithread` 反查其所属 `ID3D11Device` / `ID3D11DeviceContext`。
+    unsafe fn query_com_iface(obj: *mut c_void, iid: &[u8; 16]) -> Option<usize> {
+        if obj.is_null() {
+            return None;
+        }
+        let vt = *(obj as *const usize);
+        if vt == 0 {
+            return None;
+        }
+        let qi_addr = *((vt as *const usize).add(QUERY_INTERFACE_SLOT));
+        if qi_addr == 0 {
+            return None;
+        }
+        let fn_qi: FnQueryInterface = std::mem::transmute(qi_addr);
+        let mut out: *mut c_void = std::ptr::null_mut();
+        if fn_qi(obj, iid.as_ptr(), &mut out) == 0 && !out.is_null() {
+            let p = out as usize;
+            com_release(out);
+            return Some(p);
+        }
+        None
+    }
+
     /// 冷路径：`ID3D10Multithread::SetMultithreadProtected` 代理。
     /// 启用多线程保护后 `d3d11.dll` 会同时覆写 `ID3D11DeviceContext` 与 `ID3D11Device` 内联 vtable，此处立即重挂。
     unsafe extern "system" fn hooked_set_multithread_protected(
         mt_this: *mut c_void,
         b_enable: c_int,
     ) -> c_int {
-        let (orig_addr, ctx_ptr, dev_ptr) = {
+        let (orig_addr, mut ctx_ptr, mut dev_ptr) = {
             let vt = *(mt_this as *const usize);
             let st = cold_state().lock().ok();
             let orig = st.as_ref().and_then(|g| g.orig_set_mt.get(&vt).copied());
@@ -1356,7 +2146,25 @@ mod imp {
         };
         let orig: FnSetMultithreadProtected = std::mem::transmute(addr);
         let ret = orig(mt_this, b_enable);
+
+        // 若 mt_this 未经挂钩的 QI 路径获取（如子接口查询），直接通过 COM 聚合反查所属 Device / Context
+        if ctx_ptr.is_none() {
+            ctx_ptr = query_com_iface(mt_this, &IID_ID3D11_DEVICE_CONTEXT);
+        }
+        if dev_ptr.is_none() {
+            dev_ptr = query_com_iface(mt_this, &IID_ID3D11_DEVICE);
+        }
         if let Ok(mut st) = cold_state().lock() {
+            if ctx_ptr.is_none() {
+                if let Some(d) = dev_ptr {
+                    ctx_ptr = st.dev_to_ctx.get(&d).copied();
+                }
+            }
+            if dev_ptr.is_none() {
+                if let Some(c) = ctx_ptr {
+                    dev_ptr = st.ctx_to_dev.get(&c).copied();
+                }
+            }
             rearm_dev_and_ctx(dev_ptr, ctx_ptr, &mut st);
         }
         ret
@@ -1520,6 +2328,40 @@ mod imp {
 
                     patch_obj_qi(ctx, &mut st);
                     patch_obj_qi(dev, &mut st);
+
+                    // 预先通过 ctx/dev 探测 ID3D10Multithread vtable 并挂钩 SetMultithreadProtected，
+                    // 防止后续 VLC 经由子接口（如 ID3D11Device1/Context1）启用多线程保护时绕过 QI。
+                    for probe_obj in [ctx, dev] {
+                        if probe_obj.is_null() {
+                            continue;
+                        }
+                        let pvt = *(probe_obj as *const usize);
+                        let orig_qi_addr = st.orig_qi.get(&pvt).copied().unwrap_or(0);
+                        if orig_qi_addr != 0 {
+                            let fn_qi: FnQueryInterface = std::mem::transmute(orig_qi_addr);
+                            let mut mt_out: *mut c_void = std::ptr::null_mut();
+                            if fn_qi(probe_obj, IID_ID3D10_MULTITHREAD.as_ptr(), &mut mt_out) == 0
+                                && !mt_out.is_null()
+                            {
+                                st.mt_to_ctx.insert(mt_out as usize, ctx as usize);
+                                if !dev.is_null() {
+                                    st.mt_to_dev.insert(mt_out as usize, dev as usize);
+                                }
+                                let mt_vt = *(mt_out as *const usize);
+                                if mt_vt != 0 {
+                                    let slot_ptr = (mt_vt as *mut usize).add(MT_SET_PROTECTED_SLOT);
+                                    let cur = std::ptr::read_volatile(slot_ptr);
+                                    let hook_addr =
+                                        hooked_set_multithread_protected as *const () as usize;
+                                    if cur != 0 && cur != hook_addr {
+                                        st.orig_set_mt.insert(mt_vt, cur);
+                                        let _ = patch_ptr_slot(slot_ptr, hook_addr);
+                                    }
+                                }
+                                com_release(mt_out);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1842,5 +2684,56 @@ mod tests {
             "sample.x = shaderTexture[0].Sample(samplerState, coords).x;\nsample.a = 1;",
         );
         assert!(rewrite_vlc_spu_hlsl(&ayuv).is_none());
+    }
+
+    #[test]
+    fn resolve_native_capture_size_preserves_bd_and_corrects_dvd_sar() {
+        let vp_small_16_9 = D3d11Viewport {
+            top_left_x: 120.0,
+            top_left_y: 0.0,
+            width: 800.0,
+            height: 450.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        // 小窗口 800x450 下，4K UHD 与 1080p 蓝光严格还原为片源原始分辨率
+        assert_eq!(
+            resolve_native_capture_size((3840, 2160), vp_small_16_9),
+            (3840, 2160)
+        );
+        assert_eq!(
+            resolve_native_capture_size((1920, 1080), vp_small_16_9),
+            (1920, 1080)
+        );
+        // DVD 720x480 16:9 变形宽银幕矫正为 854x480（不压扁、不降采样）
+        assert_eq!(
+            resolve_native_capture_size((720, 480), vp_small_16_9),
+            (854, 480)
+        );
+    }
+
+    #[test]
+    fn map_spu_viewport_to_native_restores_exact_full_hd_coords() {
+        let pic_vp = D3d11Viewport {
+            top_left_x: 50.0,
+            top_left_y: 20.0,
+            width: 960.0,
+            height: 540.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let spu_vp = D3d11Viewport {
+            top_left_x: 50.0 + 211.0 * 0.5,
+            top_left_y: 20.0 + 912.0 * 0.5,
+            width: 1576.0 * 0.5,
+            height: 168.0 * 0.5,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let mapped = map_spu_viewport_to_native(spu_vp, pic_vp, 1920, 1080);
+        assert_eq!(mapped.top_left_x, 211.0);
+        assert_eq!(mapped.top_left_y, 912.0);
+        assert_eq!(mapped.width, 1576.0);
+        assert_eq!(mapped.height, 168.0);
     }
 }

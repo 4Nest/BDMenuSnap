@@ -1337,6 +1337,96 @@ impl VlcWorker {
         });
     }
 
+    /// 直接接收内存 RGBA8 原分辨率帧，后台一步完成无损 PNG 落盘、剪贴板写入与缩略图生成（免二次 PNG 解码）。
+    pub fn submit_external_rgba_snapshot(
+        &self,
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        hdr_mapped: bool,
+        copy_clipboard: bool,
+    ) {
+        let evt_clone = self.evt_tx_for_helpers.clone();
+        let wake_c = Arc::clone(&self.wake_ui);
+        std::thread::spawn(move || {
+            let time_label = Local::now().format("%H:%M:%S").to_string();
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let Some(img) = image::RgbaImage::from_raw(width, height, rgba) else {
+                let _ = evt_clone.send(VlcEvent::Toast {
+                    msg: "构造原生分辨率截图缓冲失败".into(),
+                    warn: true,
+                    secs: 3,
+                });
+                wake_c();
+                return;
+            };
+            let tmp_dest = path.with_extension("png.tmp");
+            if let Err(e) = img.save_with_format(&tmp_dest, image::ImageFormat::Png) {
+                let _ = fs::remove_file(&tmp_dest);
+                let _ = evt_clone.send(VlcEvent::Toast {
+                    msg: format!("保存截图失败: {e}"),
+                    warn: true,
+                    secs: 3,
+                });
+                wake_c();
+                return;
+            }
+            if fs::rename(&tmp_dest, &path).is_err() {
+                if let Err(e) = fs::copy(&tmp_dest, &path) {
+                    let _ = fs::remove_file(&tmp_dest);
+                    let _ = evt_clone.send(VlcEvent::Toast {
+                        msg: format!("落盘截图失败: {e}"),
+                        warn: true,
+                        secs: 3,
+                    });
+                    wake_c();
+                    return;
+                }
+                let _ = fs::remove_file(&tmp_dest);
+            }
+            let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+            #[allow(unused_mut)]
+            let mut copied = false;
+            #[cfg(feature = "gui")]
+            if copy_clipboard {
+                if let Ok(mut cb) = Clipboard::new() {
+                    if cb
+                        .set_image(ImageData {
+                            width: width as usize,
+                            height: height as usize,
+                            bytes: Cow::Borrowed(img.as_raw()),
+                        })
+                        .is_ok()
+                    {
+                        copied = true;
+                    }
+                }
+            }
+            #[cfg(not(feature = "gui"))]
+            let _ = copy_clipboard;
+
+            let thumb = image::imageops::thumbnail(&img, 320, 180);
+            let (thumb_w, thumb_h) = thumb.dimensions();
+            let _ = evt_clone.send(VlcEvent::SnapshotDone(SnapshotResult {
+                path,
+                width,
+                height,
+                file_bytes,
+                thumb_w,
+                thumb_h,
+                thumb_rgba: thumb.into_raw(),
+                copied_clipboard: copied,
+                hdr_mapped,
+                time_label,
+            }));
+            wake_c();
+        });
+    }
+
     /// 异步加载某原盘目录下已有的历史 PNG 截图缩略图（最多 24 张，按修改时间倒序）。
     pub fn load_existing_shots(&self, disc_key: String, dir: PathBuf) {
         let tx = self.evt_tx_for_helpers.clone();
