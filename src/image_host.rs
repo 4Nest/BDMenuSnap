@@ -92,11 +92,15 @@ impl UploadedImage {
 }
 
 fn build_agent(proxy_raw: &str) -> Result<ureq::Agent, String> {
+    build_agent_with_ua(proxy_raw, "BDMenuSnap/0.3")
+}
+
+fn build_agent_with_ua(proxy_raw: &str, user_agent: &str) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(90))
         .timeout_write(Duration::from_secs(90))
-        .user_agent("BDMenuSnap/0.3");
+        .user_agent(user_agent);
 
     let proxy_str = if !proxy_raw.trim().is_empty() {
         Some(proxy_raw.trim().to_string())
@@ -548,7 +552,8 @@ fn fetch_slowpics_session(agent: &ureq::Agent, force_refresh: bool) -> Result<Sl
     if !force_refresh {
         if let Ok(guard) = slowpics_session_cache().lock() {
             if let Some(ref sess) = *guard {
-                if sess.fetched_at.elapsed() < Duration::from_secs(600) {
+                // Slow.pics 下发的 XSRF-TOKEN 有效期为 14 天，进程内复用 60 分钟大幅降低 /collection 频控风险
+                if sess.fetched_at.elapsed() < Duration::from_secs(3600) {
                     return Ok(sess.clone());
                 }
             }
@@ -559,10 +564,16 @@ fn fetch_slowpics_session(agent: &ureq::Agent, force_refresh: bool) -> Result<Sl
         .get("https://slow.pics/collection")
         .set("User-Agent", SLOWPICS_UA)
         .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .set("Accept-Language", "en-US,en;q=0.9")
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(429, _) => {
-                "Slow.pics 请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string()
+            ureq::Error::Status(429, resp) => {
+                let retry = resp.header("retry-after").unwrap_or("").to_string();
+                if !retry.is_empty() {
+                    format!("Slow.pics 会话请求受限 (HTTP 429，请等待约 {retry} 秒后重试)")
+                } else {
+                    "Slow.pics 会话请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string()
+                }
             }
             ureq::Error::Status(code, _) => format!("连接 Slow.pics 失败 (HTTP {code})"),
             ureq::Error::Transport(t) => format!("连接 Slow.pics 网络错误: {t}"),
@@ -702,12 +713,13 @@ pub fn upload_slowpics_collection(
         });
     }
 
-    let agent = build_agent(&cfg.proxy)?;
-    let title = if collection_name.trim().is_empty() {
+    let agent = build_agent_with_ua(&cfg.proxy, SLOWPICS_UA)?;
+    let title_raw = if collection_name.trim().is_empty() {
         "BDMenuSnap"
     } else {
         collection_name.trim()
     };
+    let title: String = title_raw.chars().take(100).collect();
 
     // 若缓存会话失效遇 403，自动刷新一次 XSRF 会话重试
     let mut last_err = String::new();
@@ -717,7 +729,7 @@ pub fn upload_slowpics_collection(
     for attempt in 0..2 {
         let sess = fetch_slowpics_session(&agent, attempt > 0)?;
         let mut fields: Vec<(String, String)> = vec![
-            ("collectionName".into(), title.to_string()),
+            ("collectionName".into(), title.clone()),
             ("browserId".into(), sess.browser_id.clone()),
             // 严格关闭 Optimize images，确保原画无损 PNG 直存
             ("optimizeImages".into(), "false".into()),
@@ -728,7 +740,8 @@ pub fn upload_slowpics_collection(
             ("removeAfter".into(), String::new()),
         ];
         for (i, item) in prepared.iter().enumerate() {
-            fields.push((format!("images[{i}].name"), item.stem.clone()));
+            let safe_stem: String = item.stem.chars().take(80).collect();
+            fields.push((format!("images[{i}].name"), safe_stem));
             fields.push((format!("images[{i}].hentai"), "false".into()));
             fields.push((format!("images[{i}].hashSum"), item.sha256.clone()));
             fields.push((format!("images[{i}].sortOrder"), i.to_string()));
@@ -739,6 +752,7 @@ pub fn upload_slowpics_collection(
             .post("https://slow.pics/upload/collection")
             .set("User-Agent", SLOWPICS_UA)
             .set("Accept", "*/*")
+            .set("Accept-Language", "en-US,en;q=0.9")
             .set("Content-Type", &ct)
             .set("Cookie", &sess.cookie_header)
             .set("X-XSRF-TOKEN", &sess.xsrf_token)
@@ -763,8 +777,17 @@ pub fn upload_slowpics_collection(
                 last_err = "Slow.pics 会话失效 (HTTP 403)".to_string();
                 continue;
             }
-            Err(ureq::Error::Status(429, _)) => {
-                return Err("Slow.pics 请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string());
+            Err(ureq::Error::Status(429, resp)) => {
+                let txt = resp.into_string().unwrap_or_default();
+                if txt.contains("LIMIT_INCOMPLETE_UPLOAD") {
+                    return Err("Slow.pics 检测到上一笔未完成的上传，请等待约 5 分钟后重试".to_string());
+                }
+                let brief: String = txt.chars().take(160).collect();
+                return Err(if brief.is_empty() {
+                    "Slow.pics 创建合集受限 (HTTP 429)，请稍等片刻后重试".to_string()
+                } else {
+                    format!("Slow.pics 创建合集受限 (HTTP 429): {brief}")
+                });
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let txt = resp.into_string().unwrap_or_default();
@@ -800,6 +823,7 @@ pub fn upload_slowpics_collection(
         let headers = [
             ("User-Agent", SLOWPICS_UA),
             ("Accept", "*/*"),
+            ("Accept-Language", "en-US,en;q=0.9"),
             ("Cookie", sess.cookie_header.as_str()),
             ("X-XSRF-TOKEN", sess.xsrf_token.as_str()),
             ("Origin", "https://slow.pics"),
@@ -1038,5 +1062,37 @@ mod tests {
         // 老配置里残留 "Ptpimg" 时平滑回退到 Pixhost
         let p: ImageHostProvider = serde_json::from_str("\"Ptpimg\"").unwrap();
         assert_eq!(p, ImageHostProvider::Pixhost);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_slowpics_upload_smoke() {
+        use image::{ImageBuffer, Rgba};
+        let dir = std::env::temp_dir().join(format!("bdms_slowpics_live_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("Spider-Man_2026_中文测试_01.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(16, 16, |x, y| Rgba([(x * 16) as u8, (y * 16) as u8, 128, 255]));
+        img.save(&p).unwrap();
+
+        let cfg = ImageHostConfig {
+            provider: ImageHostProvider::SlowPics,
+            endpoint: String::new(),
+            api_key: String::new(),
+            field_name: "file".to_string(),
+            custom_header: String::new(),
+            json_path: String::new(),
+            proxy: String::new(),
+            link_format: ImageLinkFormat::BbcodeThumb,
+        };
+        let res = upload_image_file(&p, &cfg);
+        let _ = fs::remove_dir_all(&dir);
+        match res {
+            Ok(u) => {
+                println!("SLOWPICS_LIVE_OK: direct={} formatted={}", u.direct_url, u.formatted);
+                assert!(u.direct_url.starts_with("https://slow.pics/c/"));
+            }
+            Err(e) => panic!("SLOWPICS_LIVE_ERR: {e}"),
+        }
     }
 }
