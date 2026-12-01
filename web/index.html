@@ -60,6 +60,9 @@
         <button id="btn-toggle-side" class="btn-icon active" title="展开 / 收起侧栏">
           <svg viewBox="0 0 24 24" class="ico"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
         </button>
+        <button id="btn-settings" class="btn-icon" title="设置 (,)">
+          <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
         <button id="btn-logout" class="btn-icon hidden" title="退出登录">
           <svg viewBox="0 0 24 24" class="ico"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
         </button>
@@ -76,11 +79,11 @@
             <img src="/assets/icon.png" alt="" class="empty-logo" />
             <h2>BDMenuSnap 远程原盘工作台</h2>
             <div class="empty-actions">
-              <button id="btn-empty-browse" class="btn btn-primary">浏览服务端目录</button>
+              <button id="btn-empty-browse" class="btn btn-primary btn-lg">浏览服务端目录</button>
             </div>
             <form id="quick-open-form" class="quick-open">
               <input id="quick-path-input" type="text" placeholder="或直接输入授权目录内的原盘 / ISO 路径后回车" />
-              <button type="submit" class="btn btn-ghost">打开</button>
+              <button type="submit" class="btn btn-surface btn-lg">打开</button>
             </form>
             <div id="engine-pill-empty" class="engine-status-line"></div>
           </div>
@@ -161,17 +164,19 @@
             <div class="ctrl-sep"></div>
 
             <!-- 轨道、区码与 HDR -->
-            <div class="ctrl-group ctrl-scroll">
-              <select id="sel-title" class="mini-select ctrl-need-disc" title="标题" disabled><option>标题</option></select>
-              <select id="sel-chapter" class="mini-select ctrl-need-disc" title="章节" disabled><option>章节</option></select>
-              <select id="sel-audio" class="mini-select ctrl-need-disc" title="音轨" disabled><option>音轨</option></select>
-              <select id="sel-spu" class="mini-select ctrl-need-disc" title="字幕" disabled><option>字幕</option></select>
-              <select id="sel-region" class="mini-select" title="蓝光区域码">
+            <div class="ctrl-group ctrl-tracks">
+              <select id="sel-title" class="mini-select sel-track ctrl-need-disc" title="标题" disabled><option>标题</option></select>
+              <select id="sel-chapter" class="mini-select sel-track-ch ctrl-need-disc" title="章节" disabled><option>章节</option></select>
+              <select id="sel-audio" class="mini-select sel-track-wide ctrl-need-disc" title="音轨" disabled><option>音轨</option></select>
+              <select id="sel-spu" class="mini-select sel-track ctrl-need-disc" title="字幕" disabled><option>字幕</option></select>
+              <select id="sel-region" class="mini-select sel-compact" title="蓝光区域码">
                 <option value="A">A区</option>
                 <option value="B">B区</option>
                 <option value="C">C区</option>
               </select>
-              <button id="btn-hdr-pop" class="btn btn-ghost btn-sm" title="HDR 亮度映射设置">
+            </div>
+            <div class="ctrl-group ctrl-right">
+              <button id="btn-hdr-pop" class="btn btn-surface btn-sm" title="HDR 亮度映射设置">
                 <span id="hdr-btn-label">HDR · BT.2390</span>
               </button>
             </div>
@@ -195,13 +200,15 @@
               <option value="composite">始终含菜单</option>
               <option value="native">仅原生帧</option>
             </select>
-            <button id="btn-upload-all" class="btn btn-ghost btn-sm" title="一键上传全部截图并复制链接">全部上传</button>
-            <button id="btn-imghost-pop" class="btn-icon" title="图床上传设置">
-              <svg viewBox="0 0 24 24" class="ico"><path d="M7 18a4.5 4.5 0 0 1-.8-8.9A5.5 5.5 0 0 1 17 8.5a4 4 0 0 1 1 7.8"/><path d="M12 20v-8m-3 3 3-3 3 3"/></svg>
-            </button>
-            <button id="btn-refresh-shots" class="btn-icon" title="刷新画廊">
-              <svg viewBox="0 0 24 24" class="ico"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/></svg>
-            </button>
+            <div class="pane-toolbar-right">
+              <button id="btn-upload-all" class="btn btn-surface btn-sm" title="一键上传全部截图并复制链接">全部上传</button>
+              <button id="btn-imghost-pop" class="btn-icon" title="图床上传设置">
+                <svg viewBox="0 0 24 24" class="ico"><path d="M7 18a4.5 4.5 0 0 1-.8-8.9A5.5 5.5 0 0 1 17 8.5a4 4 0 0 1 1 7.8"/><path d="M12 20v-8m-3 3 3-3 3 3"/></svg>
+              </button>
+              <button id="btn-refresh-shots" class="btn-icon" title="刷新画廊">
+                <svg viewBox="0 0 24 24" class="ico"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/></svg>
+              </button>
+            </div>
           </div>
           <div id="gallery-list" class="gallery-list"></div>
         </section>
@@ -227,13 +234,16 @@
         <section id="pane-bdinfo" class="side-pane hidden">
           <div class="pane-toolbar">
             <select id="sel-bdinfo-pl" class="mini-select grow"></select>
-            <button id="btn-bdinfo-scan" class="btn btn-ghost btn-sm">扫描</button>
+            <button id="btn-bdinfo-scan" class="btn btn-surface btn-sm">扫描</button>
+            <button id="btn-bdinfo-expand" class="btn-icon" title="大窗查看完整 BDInfo">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
           </div>
           <div class="bdinfo-mode-bar">
-            <button class="chip active" data-bmode="summary">Quick Summary</button>
+            <button class="chip active" data-bmode="summary">摘要</button>
             <button class="chip" data-bmode="full">完整报告</button>
             <button class="chip" data-bmode="chapters">OGM 章节</button>
-            <button id="btn-bdinfo-copy" class="btn btn-ghost btn-sm ml-auto">复制</button>
+            <button id="btn-bdinfo-copy" class="chip chip-action ml-auto">复制</button>
           </div>
           <pre id="bdinfo-pre" class="bdinfo-pre">打开含 BDMV 的原盘后点击「扫描」即可生成 BDInfo。</pre>
         </section>
@@ -261,94 +271,201 @@
     </div>
   </div>
 
-  <!-- HDR 亮度映射浮层弹窗 -->
-  <div id="hdr-modal" class="modal-backdrop hidden">
-    <div class="modal-panel hdr-panel">
+  <!-- 统一设置弹窗（对齐桌面端四分类工作台） -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-panel settings-panel">
       <div class="modal-head">
-        <h3>HDR 亮度映射</h3>
-        <button id="btn-close-hdr" class="btn-icon"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <h3>设置</h3>
+        <button id="btn-close-settings" class="btn-icon" title="关闭 (Esc)"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
-      <div class="hdr-body">
-        <div class="form-line">
-          <span class="form-lbl">映射算法</span>
-          <div id="hdr-algo-group" class="chip-group">
-            <button class="chip" data-algo="Bt2390">BT.2390</button>
-            <button class="chip" data-algo="Mobius">Mobius</button>
-            <button class="chip" data-algo="Aces">ACES</button>
-            <button class="chip" data-algo="Reinhard">Reinhard</button>
-            <button class="chip" data-algo="Hable">Hable</button>
-            <button class="chip" data-algo="Off">原生</button>
+      <div class="settings-body">
+        <nav class="settings-nav" id="settings-nav">
+          <button class="snav-item active" data-stab="general">常规与截图</button>
+          <button class="snav-item" data-stab="disc">蓝光与菜单</button>
+          <button class="snav-item" data-stab="hdr">HDR 映射</button>
+          <button class="snav-item" data-stab="imghost">图床上传</button>
+        </nav>
+        <div class="settings-content">
+          <!-- Tab 1: 常规与截图 -->
+          <div class="settings-pane" data-spane="general">
+            <div class="form-line">
+              <span class="form-lbl">默认截图模式</span>
+              <div id="set-capmode-group" class="chip-group">
+                <button class="chip" data-capmode="Smart">智能模式</button>
+                <button class="chip" data-capmode="Composite">始终含菜单</button>
+                <button class="chip" data-capmode="NativeVideo">仅原生视频帧</button>
+              </div>
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">
+                <span>PNG 无损压缩 (OptiPNG)</span>
+                <span id="set-optipng-badge" class="opt-badge mono-num"></span>
+              </span>
+              <label class="chk-row"><input id="set-optipng-chk" type="checkbox" checked /> <span>使用 OptiPNG 自动无损降体积</span></label>
+            </div>
+            <div id="set-optipng-lv-row" class="form-line">
+              <span class="form-lbl">压缩级别</span>
+              <div id="set-optlevel-group" class="chip-group">
+                <button class="chip" data-optlv="1">O1 极速</button>
+                <button class="chip" data-optlv="2">O2 推荐</button>
+                <button class="chip" data-optlv="3">O3 高压</button>
+                <button class="chip" data-optlv="4">O4</button>
+                <button class="chip" data-optlv="5">O5</button>
+              </div>
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">服务端截图目录</span>
+              <code id="set-shots-dir" class="cur-path"></code>
+            </div>
+          </div>
+
+          <!-- Tab 2: 蓝光与菜单 -->
+          <div class="settings-pane hidden" data-spane="disc">
+            <div class="form-line">
+              <span class="form-lbl">默认蓝光区域码</span>
+              <div id="set-region-group" class="chip-group">
+                <button class="chip" data-reg="A">A 区（日/美/港）</button>
+                <button class="chip" data-reg="B">B 区（欧/德/意）</button>
+                <button class="chip" data-reg="C">C 区（中/俄）</button>
+              </div>
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">首选菜单语言</span>
+              <div id="set-lang-group" class="chip-group">
+                <button class="chip" data-lang="">原盘默认</button>
+                <button class="chip" data-lang="zh">中文</button>
+                <button class="chip" data-lang="ja">日本語</button>
+                <button class="chip" data-lang="en">English</button>
+                <button class="chip" data-lang="de">Deutsch</button>
+                <button class="chip" data-lang="it">Italiano</button>
+                <button class="chip" data-lang="fr">Français</button>
+              </div>
+            </div>
+            <label class="chk-row"><input id="set-automatch-chk" type="checkbox" checked /> <span>检测锁区原盘时自动匹配对应区域码</span></label>
+            <label class="chk-row"><input id="set-autoskip-chk" type="checkbox" /> <span>打开原盘时自动跳过片头直达主菜单</span></label>
+            <div class="form-line">
+              <span class="form-lbl">光盘读取缓存 <strong id="set-cache-val" class="mono-num">300 ms</strong></span>
+              <input id="set-cache-range" type="range" min="150" max="2000" step="50" value="300" />
+            </div>
+          </div>
+
+          <!-- Tab 3: HDR 映射（拖动实时生效） -->
+          <div class="settings-pane hidden" data-spane="hdr">
+            <div class="form-line">
+              <span class="form-lbl">映射算法</span>
+              <div id="hdr-algo-group" class="chip-group">
+                <button class="chip" data-algo="Bt2390">BT.2390</button>
+                <button class="chip" data-algo="Mobius">Mobius</button>
+                <button class="chip" data-algo="Aces">ACES</button>
+                <button class="chip" data-algo="Reinhard">Reinhard</button>
+                <button class="chip" data-algo="Hable">Hable</button>
+                <button class="chip" data-algo="Off">原生</button>
+              </div>
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">目标亮度 <strong id="hdr-nits-val" class="mono-num">120 nits</strong></span>
+              <input id="hdr-nits-range" type="range" min="60" max="350" step="5" value="120" />
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">源峰值基准 <strong id="hdr-peak-val" class="mono-num">1000 nits</strong></span>
+              <input id="hdr-peak-range" type="range" min="400" max="10000" step="100" value="1000" />
+            </div>
+            <label class="chk-row"><input id="hdr-spu-chk" type="checkbox" checked /> <span>4K 菜单按钮、章节图与字幕层同步映射 (PQ→SDR)</span></label>
+            <label class="chk-row"><input id="hdr-snap-chk" type="checkbox" checked /> <span>原生 4K 截图同步转为 SDR 色彩</span></label>
+            <div id="hdr-meta-foot" class="meta-foot mono-num"></div>
+          </div>
+
+          <!-- Tab 4: 图床上传 -->
+          <div class="settings-pane hidden" data-spane="imghost">
+            <div class="form-line">
+              <span class="form-lbl">图床服务</span>
+              <div id="ih-provider-group" class="chip-group">
+                <button class="chip" data-prov="Pixhost">Pixhost (免Key)</button>
+                <button class="chip" data-prov="SlowPics">Slow.pics</button>
+                <button class="chip" data-prov="Picx">PicX (picx.cx)</button>
+                <button class="chip" data-prov="Imgbb">ImgBB</button>
+                <button class="chip" data-prov="Chevereto">Chevereto</button>
+                <button class="chip" data-prov="Lsky">Lsky Pro</button>
+                <button class="chip" data-prov="Custom">自定义</button>
+              </div>
+            </div>
+            <div id="ih-row-slowpics" class="form-line hidden">
+              <span class="form-lbl">
+                <span>Slow.pics 登录 Cookie（可选，绑定账号便于删图） <span id="ih-sp-status" class="muted"></span></span>
+                <span class="inline-actions">
+                  <button id="btn-verify-slowpics" type="button" class="link-btn link-accent">验证登录</button>
+                  <button id="btn-clear-spcookie" type="button" class="link-btn hidden">清除</button>
+                </span>
+              </span>
+              <input id="ih-sp-cookie" type="password" class="text-input" placeholder="粘贴浏览器登录后的 SLW_SESSION=... 或整串 Cookie（留空匿名）" autocomplete="off" />
+              <div class="input-with-btn">
+                <input id="ih-sp-bid" type="text" class="text-input mono-num" placeholder="Browser ID (UUID，可选；留空自动生成)" />
+                <button id="btn-gen-spbid" type="button" class="btn btn-surface btn-sm">生成 ID</button>
+              </div>
+            </div>
+            <div id="ih-row-endpoint" class="form-line hidden">
+              <span class="form-lbl">接口地址</span>
+              <input id="ih-endpoint" type="text" class="text-input" placeholder="https://example.com/api/1/upload" />
+            </div>
+            <div id="ih-row-key" class="form-line hidden">
+              <span class="form-lbl">
+                <span>API Key / Token <span id="ih-key-status" class="muted"></span></span>
+                <button id="btn-clear-apikey" type="button" class="link-btn hidden">清除密钥</button>
+              </span>
+              <input id="ih-apikey" type="password" class="text-input" placeholder="留空保持已保存的密钥" autocomplete="off" />
+            </div>
+            <div id="ih-row-custom" class="form-line hidden">
+              <span class="form-lbl">自定义字段 / 请求头 / JSON 路径</span>
+              <div class="input-row-2">
+                <input id="ih-field" type="text" class="text-input" placeholder="文件字段名 (file)" />
+                <input id="ih-jpath" type="text" class="text-input" placeholder="JSON 路径 (留空自动嗅探)" />
+              </div>
+              <input id="ih-header" type="text" class="text-input" placeholder="自定义 Header (如 Authorization: Bearer ...)" />
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">复制格式</span>
+              <div id="ih-format-group" class="chip-group">
+                <button class="chip" data-fmt="BbcodeThumb">BBCode 缩略图</button>
+                <button class="chip" data-fmt="Bbcode">BBCode 原图</button>
+                <button class="chip" data-fmt="DirectUrl">原图直链</button>
+                <button class="chip" data-fmt="Markdown">Markdown</button>
+              </div>
+            </div>
+            <div class="form-line">
+              <span class="form-lbl">HTTP 代理（可选）</span>
+              <input id="ih-proxy" type="text" class="text-input" placeholder="留空自动继承 HTTPS_PROXY / HTTP_PROXY" />
+            </div>
+            <label class="chk-row"><input id="ih-auto-chk" type="checkbox" /> <span>每次截图后自动上传图床并复制链接</span></label>
           </div>
         </div>
-        <div class="form-line">
-          <span class="form-lbl">目标亮度 <strong id="hdr-nits-val" class="mono-num">120 nits</strong></span>
-          <input id="hdr-nits-range" type="range" min="60" max="350" step="5" value="120" />
-        </div>
-        <div class="form-line">
-          <span class="form-lbl">源峰值基准 <strong id="hdr-peak-val" class="mono-num">1000 nits</strong></span>
-          <input id="hdr-peak-range" type="range" min="400" max="10000" step="100" value="1000" />
-        </div>
-        <label class="chk-row"><input id="hdr-spu-chk" type="checkbox" checked /> <span>4K 菜单按钮、章节图与字幕层同步映射 (PQ→SDR)</span></label>
-        <label class="chk-row"><input id="hdr-snap-chk" type="checkbox" checked /> <span>原生 4K 截图同步转为 SDR 色彩</span></label>
-        <div id="hdr-meta-foot" class="meta-foot mono-num"></div>
+      </div>
+      <div class="settings-foot">
+        <button id="btn-cancel-settings" class="btn btn-ghost btn-sm">关闭</button>
+        <button id="btn-save-settings" class="btn btn-primary btn-sm">保存设置</button>
       </div>
     </div>
   </div>
 
-  <!-- 图床上传设置弹窗 -->
-  <div id="imghost-modal" class="modal-backdrop hidden">
-    <div class="modal-panel hdr-panel">
+  <!-- BDInfo 大窗完整预览弹窗 -->
+  <div id="bdinfo-modal" class="modal-backdrop hidden">
+    <div class="modal-panel bdinfo-modal-panel">
       <div class="modal-head">
-        <h3>图床上传</h3>
-        <button id="btn-close-imghost" class="btn-icon"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-      </div>
-      <div class="hdr-body">
-        <div class="form-line">
-          <span class="form-lbl">图床服务</span>
-          <div id="ih-provider-group" class="chip-group">
-            <button class="chip" data-prov="Pixhost">Pixhost (免Key)</button>
-            <button class="chip" data-prov="SlowPics">Slow.pics (免Key)</button>
-            <button class="chip" data-prov="Picx">PicX (picx.cx)</button>
-            <button class="chip" data-prov="Imgbb">ImgBB</button>
-            <button class="chip" data-prov="Chevereto">Chevereto</button>
-            <button class="chip" data-prov="Lsky">Lsky Pro</button>
-            <button class="chip" data-prov="Custom">自定义</button>
+        <div class="bdinfo-modal-head-left">
+          <h3>BDInfo 详细报告</h3>
+          <select id="sel-bdinfo-modal-pl" class="mini-select sel-bdinfo-modal"></select>
+        </div>
+        <div class="bdinfo-modal-head-right">
+          <div class="chip-group" id="bdinfo-modal-modes">
+            <button class="chip active" data-bmode="summary">Quick Summary</button>
+            <button class="chip" data-bmode="full">完整报告</button>
+            <button class="chip" data-bmode="chapters">OGM 章节</button>
           </div>
-        </div>
-        <div id="ih-row-endpoint" class="form-line hidden">
-          <span class="form-lbl">接口地址</span>
-          <input id="ih-endpoint" type="text" class="text-input" placeholder="https://example.com/api/1/upload" />
-        </div>
-        <div id="ih-row-key" class="form-line hidden">
-          <span class="form-lbl">API Key / Token <span id="ih-key-status" class="muted"></span></span>
-          <input id="ih-apikey" type="password" class="text-input" placeholder="留空保持已保存的密钥" autocomplete="off" />
-        </div>
-        <div id="ih-row-custom" class="form-line hidden">
-          <span class="form-lbl">自定义字段 / 请求头 / JSON 路径</span>
-          <div class="input-row-2">
-            <input id="ih-field" type="text" class="text-input" placeholder="文件字段名 (file)" />
-            <input id="ih-jpath" type="text" class="text-input" placeholder="JSON 路径 (留空自动嗅探)" />
-          </div>
-          <input id="ih-header" type="text" class="text-input" placeholder="自定义 Header (如 Authorization: Bearer ...)" />
-        </div>
-        <div class="form-line">
-          <span class="form-lbl">复制格式</span>
-          <div id="ih-format-group" class="chip-group">
-            <button class="chip" data-fmt="BbcodeThumb">BBCode 缩略图</button>
-            <button class="chip" data-fmt="Bbcode">BBCode 原图</button>
-            <button class="chip" data-fmt="DirectUrl">原图直链</button>
-            <button class="chip" data-fmt="Markdown">Markdown</button>
-          </div>
-        </div>
-        <div class="form-line">
-          <span class="form-lbl">HTTP 代理（可选）</span>
-          <input id="ih-proxy" type="text" class="text-input" placeholder="留空自动继承 HTTPS_PROXY / HTTP_PROXY" />
-        </div>
-        <label class="chk-row"><input id="ih-auto-chk" type="checkbox" /> <span>每次截图后自动上传图床并复制链接</span></label>
-        <div class="modal-foot">
-          <button id="btn-save-imghost" class="btn btn-primary btn-sm">保存配置</button>
+          <button id="btn-bdinfo-modal-copy" class="btn btn-primary btn-sm">复制</button>
+          <button id="btn-bdinfo-modal-dl" class="btn btn-surface btn-sm">导出 .txt</button>
+          <button id="btn-close-bdinfo-modal" class="btn-icon" title="关闭 (Esc)"><svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
       </div>
+      <pre id="bdinfo-modal-pre" class="bdinfo-pre bdinfo-modal-pre"></pre>
     </div>
   </div>
 

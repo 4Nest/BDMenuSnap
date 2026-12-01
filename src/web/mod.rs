@@ -9,6 +9,7 @@ use crate::config::CaptureMode;
 use crate::web::auth::{extract_session_token, SESSION_COOKIE};
 use crate::web::session::{
     HdmvExportReq, HdrUpdateReq, ImageHostUpdateReq, PlayerCmdReq, WebAppState,
+    WebSettingsUpdateReq,
 };
 use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, SET_COOKIE};
@@ -178,6 +179,8 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
         .route("/api/player/mouse", post(api_player_mouse))
         .route("/api/hdr", post(api_hdr_update))
         .route("/api/image-host", get(api_image_host_get).post(api_image_host_update))
+        .route("/api/settings", get(api_settings_get).post(api_settings_update))
+        .route("/api/slowpics/verify", post(api_slowpics_verify))
         .route("/api/capture", post(api_capture))
         .route("/api/shots", get(api_shots_list))
         .route("/api/shots/upload", post(api_shot_upload))
@@ -483,6 +486,42 @@ async fn api_image_host_update(
     match state.update_image_host(req) {
         Ok(dto) => Json(dto).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_settings_get(State(state): State<Arc<WebAppState>>) -> Response {
+    match state.get_settings_dto() {
+        Ok(dto) => Json(dto).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_settings_update(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<WebSettingsUpdateReq>,
+) -> Response {
+    match state.update_settings(req) {
+        Ok(dto) => Json(dto).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SlowPicsVerifyReq {
+    cookie: Option<String>,
+    proxy: Option<String>,
+}
+
+async fn api_slowpics_verify(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<SlowPicsVerifyReq>,
+) -> Response {
+    let st = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || st.verify_slowpics_cookie(req.cookie, req.proxy)).await
+    {
+        Ok(Ok(logged_in)) => Json(serde_json::json!({ "ok": true, "logged_in": logged_in })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

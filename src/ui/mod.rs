@@ -243,6 +243,8 @@ pub struct DiscSnapApp {
     pub batch_uploading: bool,
     upload_tx: Sender<UploadMsg>,
     upload_rx: Receiver<UploadMsg>,
+    pub slowpics_verify_rx: Option<Receiver<Result<bool, String>>>,
+    pub slowpics_verify_status: Option<(bool, String)>,
     native_cap_tx: Sender<NativeCapMsg>,
     native_cap_rx: Receiver<NativeCapMsg>,
     png_opt_worker: PngOptWorker,
@@ -356,6 +358,8 @@ impl DiscSnapApp {
             batch_uploading: false,
             upload_tx,
             upload_rx,
+            slowpics_verify_rx: None,
+            slowpics_verify_status: None,
             native_cap_tx,
             native_cap_rx,
             png_opt_worker,
@@ -445,6 +449,7 @@ impl DiscSnapApp {
     pub fn open_modal(&mut self, modal: ActiveModal) {
         if modal == ActiveModal::Settings {
             self.draft_cfg = Some(self.cfg.clone());
+            self.slowpics_verify_status = None;
         } else if modal == ActiveModal::CommandPalette {
             self.cmd_query.clear();
             self.cmd_selected = 0;
@@ -890,9 +895,14 @@ impl DiscSnapApp {
             || new_cfg.custom_vlc != self.cfg.custom_vlc
             || new_cfg.custom_java != self.cfg.custom_java;
 
+        let slowpics_changed = new_cfg.slowpics_cookie != self.cfg.slowpics_cookie
+            || new_cfg.slowpics_browser_id != self.cfg.slowpics_browser_id;
         let theme_changed = new_cfg.theme_mode != self.cfg.theme_mode;
         self.cfg = new_cfg;
         self.cfg.sanitize();
+        if slowpics_changed {
+            image_host::invalidate_slowpics_session();
+        }
         self.active_region = self.cfg.bluray_region.clone();
         Self::sync_hdr_params_to_gpu(&self.cfg);
         save_config(&self.cfg);
@@ -1021,6 +1031,21 @@ impl DiscSnapApp {
             dest,
             copy_clipboard: copy_cb,
             hdr_tonemap: self.cfg.hdr_snapshot_tonemap,
+        });
+    }
+
+    pub fn verify_slowpics_async(&mut self, cfg: ImageHostConfig) {
+        if self.slowpics_verify_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.slowpics_verify_rx = Some(rx);
+        self.slowpics_verify_status = Some((false, "正在验证 Slow.pics 登录态...".to_string()));
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = image_host::verify_slowpics_login(&cfg);
+            let _ = tx.send(res);
+            wake.request_repaint();
         });
     }
 
@@ -2393,6 +2418,29 @@ impl DiscSnapApp {
                             copy_clipboard: copy_cb,
                             hdr_tonemap: self.cfg.hdr_snapshot_tonemap,
                         });
+                    }
+                }
+            }
+        }
+
+        // 接收 Slow.pics 登录态异步校验结果
+        if let Some(ref rx) = self.slowpics_verify_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.slowpics_verify_rx = None;
+                match res {
+                    Ok(true) => {
+                        let msg = "已登录 Slow.pics 账号，上传合集可归属管理并删除".to_string();
+                        self.slowpics_verify_status = Some((true, msg.clone()));
+                        self.set_toast(msg, false, 4);
+                    }
+                    Ok(false) => {
+                        let msg = "未填 Cookie（当前为匿名模式，无法删除已传合集）".to_string();
+                        self.slowpics_verify_status = Some((false, msg.clone()));
+                        self.set_toast(msg, true, 4);
+                    }
+                    Err(e) => {
+                        self.slowpics_verify_status = Some((false, e.clone()));
+                        self.set_toast(e, true, 5);
                     }
                 }
             }

@@ -277,7 +277,7 @@ impl ImageHostProvider {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pixhost => "Pixhost (免Key)",
-            Self::SlowPics => "Slow.pics (免Key)",
+            Self::SlowPics => "Slow.pics",
             Self::Picx => "PicX (picx.cx)",
             Self::Imgbb => "ImgBB",
             Self::Chevereto => "Chevereto",
@@ -483,6 +483,12 @@ pub struct AppConfig {
     pub image_host_link_format: ImageLinkFormat,
     #[serde(default)]
     pub image_host_auto_upload: bool,
+    /// Slow.pics 账号登录 Cookie（可选，如 `SLW_SESSION=...` 或完整浏览器 Cookie；填写后上传归属个人账号可随时删图）
+    #[serde(default)]
+    pub slowpics_cookie: String,
+    /// Slow.pics 持久化 Browser ID（可选 UUID，用于在匿名或非登录状态下也能按 Browser ID 找回管理上传）
+    #[serde(default)]
+    pub slowpics_browser_id: String,
 
     // PNG 无损压缩降体积（OptiPNG）
     #[serde(default = "default_true")]
@@ -543,6 +549,8 @@ impl Default for AppConfig {
             image_host_proxy: String::new(),
             image_host_link_format: ImageLinkFormat::default(),
             image_host_auto_upload: false,
+            slowpics_cookie: String::new(),
+            slowpics_browser_id: String::new(),
             png_optipng_enabled: true,
             png_optipng_level: default_optipng_level(),
             optipng_path: String::new(),

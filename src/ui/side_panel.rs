@@ -214,6 +214,7 @@ fn show_gallery_tab(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
     let mut delete_idx: Option<usize> = None;
 
     egui::ScrollArea::vertical()
+        .id_salt("gallery_side_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             let item_w = ui.available_width();
@@ -246,21 +247,24 @@ fn show_gallery_tab(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
 
                 ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
-                    let meta_str = format!(
-                        "{}×{} · {}",
-                        shot.width,
-                        shot.height,
-                        format_bytes(shot.file_bytes)
-                    );
-                    ui.label(
-                        RichText::new(meta_str)
-                            .monospace()
-                            .size(11.0)
-                            .color(p.text_secondary),
-                    );
+                ui.allocate_ui_with_layout(
+                    vec2(item_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let meta_str = format!(
+                            "{}×{} · {}",
+                            shot.width,
+                            shot.height,
+                            format_bytes(shot.file_bytes)
+                        );
+                        ui.label(
+                            RichText::new(meta_str)
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if icon_button(
                             ui,
@@ -405,6 +409,7 @@ fn show_disc_tab(app: &mut DiscSnapApp, ctx: &egui::Context, ui: &mut Ui, p: &Pa
     let mut trigger_export: Option<Option<std::collections::HashSet<String>>> = None;
 
     egui::ScrollArea::vertical()
+        .id_salt("disc_side_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             // 1. 多盘合集切换列表

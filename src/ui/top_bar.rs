@@ -102,19 +102,26 @@ pub fn show(app: &mut DiscSnapApp, ctx: &egui::Context) {
                                     }
                                 }
 
-                                // 弹性单行截断盘名
+                                // 弹性单行截断盘名（严格左对齐紧贴标签，不居中漂浮）
                                 let name_w = (ui.available_width() - 26.0).max(40.0);
-                                let name_resp = ui.add_sized(
-                                    vec2(name_w, 22.0),
-                                    egui::Label::new(
-                                        RichText::new(&disc.name)
-                                            .size(13.0)
-                                            .color(p.text_primary)
-                                            .strong(),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::hover()),
-                                );
+                                let (name_rect, name_resp) =
+                                    ui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
+                                if ui.is_rect_visible(name_rect) {
+                                    let name_font = FontId::proportional(13.0);
+                                    let (shown, _) = crate::ui::side_panel::truncate_with_ellipsis(
+                                        ui.painter(),
+                                        &disc.name,
+                                        &name_font,
+                                        (name_w - 4.0).max(20.0),
+                                    );
+                                    ui.painter().text(
+                                        pos2(name_rect.min.x + 2.0, name_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        shown,
+                                        name_font,
+                                        p.text_primary,
+                                    );
+                                }
                                 crate::tooltip::hover_tip(
                                     &name_resp,
                                     &format!("{}\n{}", disc.name, disc.root_path.display()),

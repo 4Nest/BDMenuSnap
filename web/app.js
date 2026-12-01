@@ -159,6 +159,8 @@
     if (items.length && curVal !== undefined && curVal !== null) {
       sel.value = String(curVal);
     }
+    const selOpt = sel.options[sel.selectedIndex];
+    sel.title = selOpt ? selOpt.textContent : emptyLabel;
   }
 
   function renderState(d) {
@@ -822,7 +824,16 @@
     filterTimer = setTimeout(() => loadBrowser(state.browserPath, $("browser-filter").value), 160);
   };
 
-  // ---- HDR 实时映射弹窗 ----
+  // ---- 统一多标签设置弹窗（常规与 OptiPNG / 蓝光 / HDR / 图床）----
+  let setCapMode = "Smart";
+  let setOptLevel = 2;
+  let setRegion = "A";
+  let setLang = "";
+  let ihProvider = "Pixhost";
+  let ihFormat = "BbcodeThumb";
+  let ihClearKey = false;
+  let ihClearSpCookie = false;
+
   function syncHdrModal(hdr) {
     document.querySelectorAll("#hdr-algo-group .chip").forEach((c) => {
       c.classList.toggle("active", c.dataset.algo === hdr.algo);
@@ -850,8 +861,128 @@
     }
   }
 
-  $("btn-hdr-pop").onclick = () => $("hdr-modal").classList.remove("hidden");
-  $("btn-close-hdr").onclick = () => $("hdr-modal").classList.add("hidden");
+  function switchSettingsTab(tab) {
+    document.querySelectorAll("#settings-nav .snav-item").forEach((b) => {
+      b.classList.toggle("active", b.dataset.stab === tab);
+    });
+    document.querySelectorAll(".settings-pane").forEach((p) => {
+      p.classList.toggle("hidden", p.dataset.spane !== tab);
+    });
+  }
+
+  function refreshSettingsChips() {
+    document.querySelectorAll("#set-capmode-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.capmode === setCapMode);
+    });
+    document.querySelectorAll("#set-optlevel-group .chip").forEach((c) => {
+      c.classList.toggle("active", Number(c.dataset.optlv) === setOptLevel);
+    });
+    $("set-optipng-lv-row").classList.toggle("hidden", !$("set-optipng-chk").checked);
+    document.querySelectorAll("#set-region-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.reg === setRegion);
+    });
+    document.querySelectorAll("#set-lang-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.lang === setLang);
+    });
+    document.querySelectorAll("#ih-provider-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.prov === ihProvider);
+    });
+    document.querySelectorAll("#ih-format-group .chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.fmt === ihFormat);
+    });
+    const needEp = ["Chevereto", "Lsky", "Custom"].includes(ihProvider);
+    const needKey = ["Picx", "Imgbb", "Chevereto", "Lsky", "Custom"].includes(ihProvider);
+    $("ih-row-slowpics").classList.toggle("hidden", ihProvider !== "SlowPics");
+    $("ih-row-endpoint").classList.toggle("hidden", !needEp);
+    $("ih-row-key").classList.toggle("hidden", !needKey);
+    $("ih-row-custom").classList.toggle("hidden", ihProvider !== "Custom");
+  }
+
+  async function openSettingsModal(initialTab = "general") {
+    try {
+      const s = await api("/api/settings");
+      setCapMode = s.capture_mode || "Smart";
+      setOptLevel = Number(s.png_optipng_level || 2);
+      setRegion = s.bluray_region || "A";
+      setLang = s.menu_language || "";
+      $("set-optipng-chk").checked = !!s.png_optipng_enabled;
+      const badge = $("set-optipng-badge");
+      if (s.optipng_version) {
+        badge.textContent = s.optipng_version;
+        badge.classList.add("ok");
+      } else {
+        badge.textContent = "内置无损兜底";
+        badge.classList.remove("ok");
+      }
+      $("set-shots-dir").textContent = s.shots_dir || "";
+      $("set-automatch-chk").checked = !!s.auto_match_region;
+      $("set-autoskip-chk").checked = !!s.auto_skip_intro;
+      const cacheMs = Number(s.disc_caching_ms || 300);
+      $("set-cache-range").value = cacheMs;
+      $("set-cache-val").textContent = `${cacheMs} ms`;
+
+      if (s.hdr) syncHdrModal(s.hdr);
+
+      const ih = s.image_host || {};
+      ihProvider = ih.provider || "Pixhost";
+      ihFormat = ih.link_format || "BbcodeThumb";
+      ihClearKey = false;
+      ihClearSpCookie = false;
+      $("ih-sp-cookie").value = "";
+      $("ih-sp-status").textContent = ih.slowpics_cookie_set ? "(已配置登录态)" : "(匿名)";
+      $("btn-clear-spcookie").classList.toggle("hidden", !ih.slowpics_cookie_set);
+      $("ih-sp-bid").value = ih.slowpics_browser_id || "";
+      $("ih-endpoint").value = ih.endpoint || "";
+      $("ih-apikey").value = "";
+      $("ih-key-status").textContent = ih.api_key_set ? "(已配置)" : "";
+      $("btn-clear-apikey").classList.toggle("hidden", !ih.api_key_set);
+      $("ih-field").value = ih.field_name || "file";
+      $("ih-header").value = ih.custom_header || "";
+      $("ih-jpath").value = ih.json_path || "";
+      $("ih-proxy").value = ih.proxy || "";
+      $("ih-auto-chk").checked = !!ih.auto_upload;
+
+      refreshSettingsChips();
+      switchSettingsTab(initialTab);
+      $("settings-modal").classList.remove("hidden");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function closeSettingsModal() {
+    $("settings-modal").classList.add("hidden");
+  }
+
+  $("btn-settings").onclick = () => openSettingsModal("general");
+  $("btn-hdr-pop").onclick = () => openSettingsModal("hdr");
+  $("btn-imghost-pop").onclick = () => openSettingsModal("imghost");
+  $("btn-close-settings").onclick = closeSettingsModal;
+  $("btn-cancel-settings").onclick = closeSettingsModal;
+  $("settings-modal").onclick = (e) => {
+    if (e.target === $("settings-modal")) closeSettingsModal();
+  };
+  document.querySelectorAll("#settings-nav .snav-item").forEach((b) => {
+    b.onclick = () => switchSettingsTab(b.dataset.stab);
+  });
+
+  document.querySelectorAll("#set-capmode-group .chip").forEach((c) => {
+    c.onclick = () => { setCapMode = c.dataset.capmode; refreshSettingsChips(); };
+  });
+  document.querySelectorAll("#set-optlevel-group .chip").forEach((c) => {
+    c.onclick = () => { setOptLevel = Number(c.dataset.optlv); refreshSettingsChips(); };
+  });
+  $("set-optipng-chk").onchange = refreshSettingsChips;
+  document.querySelectorAll("#set-region-group .chip").forEach((c) => {
+    c.onclick = () => { setRegion = c.dataset.reg; refreshSettingsChips(); };
+  });
+  document.querySelectorAll("#set-lang-group .chip").forEach((c) => {
+    c.onclick = () => { setLang = c.dataset.lang; refreshSettingsChips(); };
+  });
+  $("set-cache-range").oninput = (e) => {
+    $("set-cache-val").textContent = `${Number(e.target.value)} ms`;
+  };
+
   document.querySelectorAll("#hdr-algo-group .chip").forEach((c) => {
     c.onclick = () => patchHdr({ algo: c.dataset.algo });
   });
@@ -868,61 +999,71 @@
   $("hdr-spu-chk").onchange = (e) => patchHdr({ spu_tonemap: e.target.checked });
   $("hdr-snap-chk").onchange = (e) => patchHdr({ snapshot_tonemap: e.target.checked });
 
-  // ---- 图床上传配置弹窗 ----
-  let ihProvider = "Pixhost";
-  let ihFormat = "BbcodeThumb";
-
-  function refreshImgHostVisibility() {
-    document.querySelectorAll("#ih-provider-group .chip").forEach((c) => {
-      c.classList.toggle("active", c.dataset.prov === ihProvider);
-    });
-    document.querySelectorAll("#ih-format-group .chip").forEach((c) => {
-      c.classList.toggle("active", c.dataset.fmt === ihFormat);
-    });
-    const needEp = ["Chevereto", "Lsky", "Custom"].includes(ihProvider);
-    const needKey = ["Picx", "Imgbb", "Chevereto", "Lsky", "Custom"].includes(ihProvider);
-    $("ih-row-endpoint").classList.toggle("hidden", !needEp);
-    $("ih-row-key").classList.toggle("hidden", !needKey);
-    $("ih-row-custom").classList.toggle("hidden", ihProvider !== "Custom");
-  }
-
-  async function openImgHostModal() {
-    try {
-      const cfg = await api("/api/image-host");
-      ihProvider = cfg.provider || "Pixhost";
-      ihFormat = cfg.link_format || "BbcodeThumb";
-      $("ih-endpoint").value = cfg.endpoint || "";
-      $("ih-apikey").value = "";
-      $("ih-key-status").textContent = cfg.api_key_set ? "(已配置)" : "";
-      $("ih-field").value = cfg.field_name || "file";
-      $("ih-header").value = cfg.custom_header || "";
-      $("ih-jpath").value = cfg.json_path || "";
-      $("ih-proxy").value = cfg.proxy || "";
-      $("ih-auto-chk").checked = !!cfg.auto_upload;
-      refreshImgHostVisibility();
-      $("imghost-modal").classList.remove("hidden");
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  }
-
-  $("btn-imghost-pop").onclick = openImgHostModal;
-  $("btn-close-imghost").onclick = () => $("imghost-modal").classList.add("hidden");
   document.querySelectorAll("#ih-provider-group .chip").forEach((c) => {
-    c.onclick = () => {
-      ihProvider = c.dataset.prov;
-      refreshImgHostVisibility();
-    };
+    c.onclick = () => { ihProvider = c.dataset.prov; refreshSettingsChips(); };
   });
   document.querySelectorAll("#ih-format-group .chip").forEach((c) => {
-    c.onclick = () => {
-      ihFormat = c.dataset.fmt;
-      refreshImgHostVisibility();
-    };
+    c.onclick = () => { ihFormat = c.dataset.fmt; refreshSettingsChips(); };
   });
-  $("btn-save-imghost").onclick = async () => {
+  $("btn-clear-apikey").onclick = () => {
+    ihClearKey = true;
+    $("ih-apikey").value = "";
+    $("ih-key-status").textContent = "(保存后清除)";
+    $("btn-clear-apikey").classList.add("hidden");
+  };
+  $("ih-sp-cookie").oninput = () => {
+    const hasVal = $("ih-sp-cookie").value.trim().length > 0;
+    if (hasVal) {
+      ihClearSpCookie = false;
+      $("btn-clear-spcookie").classList.remove("hidden");
+    }
+  };
+  $("btn-clear-spcookie").onclick = () => {
+    ihClearSpCookie = true;
+    $("ih-sp-cookie").value = "";
+    $("ih-sp-status").textContent = "(保存后切换匿名)";
+    $("btn-clear-spcookie").classList.add("hidden");
+  };
+  $("btn-gen-spbid").onclick = () => {
+    const id = (crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+          const r = (Math.random() * 16) | 0;
+          return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+        });
+    $("ih-sp-bid").value = id;
+    showToast("已生成持久化 Browser ID（保存生效）");
+  };
+  $("btn-verify-slowpics").onclick = async () => {
+    const btn = $("btn-verify-slowpics");
+    btn.disabled = true;
+    btn.textContent = "验证中…";
     try {
-      const payload = {
+      const ck = $("ih-sp-cookie").value.trim();
+      const pr = $("ih-proxy").value.trim();
+      const r = await api("/api/slowpics/verify", {
+        method: "POST",
+        body: JSON.stringify({ cookie: ck || null, proxy: pr || null }),
+      });
+      if (r.logged_in) {
+        $("ih-sp-status").textContent = "(已登录账号 ✓)";
+        showToast("已验证：Slow.pics 账号登录有效，上传后可自由删图");
+      } else {
+        $("ih-sp-status").textContent = "(匿名会话)";
+        showToast("当前为匿名模式，填入登录 Cookie 可绑定个人账号");
+      }
+    } catch (err) {
+      $("ih-sp-status").textContent = "(验证失败)";
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "验证登录";
+    }
+  };
+
+  $("btn-save-settings").onclick = async () => {
+    try {
+      const ihPayload = {
         provider: ihProvider,
         endpoint: $("ih-endpoint").value.trim(),
         field_name: $("ih-field").value.trim() || "file",
@@ -931,12 +1072,38 @@
         proxy: $("ih-proxy").value.trim(),
         link_format: ihFormat,
         auto_upload: $("ih-auto-chk").checked,
+        clear_api_key: ihClearKey,
+        clear_slowpics_cookie: ihClearSpCookie,
+        slowpics_browser_id: $("ih-sp-bid").value.trim(),
       };
       const k = $("ih-apikey").value.trim();
-      if (k) payload.api_key = k;
-      await api("/api/image-host", { method: "POST", body: JSON.stringify(payload) });
-      $("imghost-modal").classList.add("hidden");
-      showToast("图床配置已保存");
+      if (k) {
+        ihPayload.api_key = k;
+        ihPayload.clear_api_key = false;
+      }
+      const spCk = $("ih-sp-cookie").value.trim();
+      if (spCk) {
+        ihPayload.slowpics_cookie = spCk;
+        ihPayload.clear_slowpics_cookie = false;
+      }
+      const payload = {
+        capture_mode: setCapMode,
+        png_optipng_enabled: $("set-optipng-chk").checked,
+        png_optipng_level: setOptLevel,
+        bluray_region: setRegion,
+        auto_match_region: $("set-automatch-chk").checked,
+        auto_skip_intro: $("set-autoskip-chk").checked,
+        menu_language: setLang,
+        disc_caching_ms: Number($("set-cache-range").value),
+        image_host: ihPayload,
+      };
+      const saved = await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
+      // 同步画廊默认截图模式与底栏区码选择器
+      const modeMap = { Smart: "smart", Composite: "composite", NativeVideo: "native" };
+      if (modeMap[saved.capture_mode]) $("sel-cap-mode").value = modeMap[saved.capture_mode];
+      if (saved.bluray_region) $("sel-region").value = saved.bluray_region;
+      closeSettingsModal();
+      showToast("设置已保存");
     } catch (err) {
       showToast(err.message, true);
     }
@@ -975,12 +1142,16 @@
       state.bdinfo = rep;
       state.bdinfoPlIdx = 0;
       const sel = $("sel-bdinfo-pl");
+      const mSel = $("sel-bdinfo-modal-pl");
       sel.innerHTML = "";
+      mSel.innerHTML = "";
       (rep.playlists || []).forEach((pl, i) => {
+        const label = `${pl.playlist} · ${pl.duration_label} · ${pl.size_label}`;
         const o = document.createElement("option");
         o.value = String(i);
-        o.textContent = `${pl.playlist} · ${pl.duration_label} · ${pl.size_label}`;
+        o.textContent = label;
         sel.appendChild(o);
+        mSel.appendChild(o.cloneNode(true));
       });
       renderBdInfoText();
     } catch (err) {
@@ -991,25 +1162,22 @@
   function renderBdInfoText() {
     if (!state.bdinfo || !state.bdinfo.playlists.length) return;
     const pl = state.bdinfo.playlists[state.bdinfoPlIdx] || state.bdinfo.playlists[0];
-    $("bdinfo-pre").textContent =
+    const txt =
       state.bdinfoMode === "full"
         ? pl.full_report
         : state.bdinfoMode === "chapters"
         ? pl.ogm_chapters
         : pl.quick_summary;
+    $("bdinfo-pre").textContent = txt;
+    $("bdinfo-modal-pre").textContent = txt;
+    $("sel-bdinfo-pl").value = String(state.bdinfoPlIdx);
+    $("sel-bdinfo-modal-pl").value = String(state.bdinfoPlIdx);
+    document.querySelectorAll(".bdinfo-mode-bar .chip[data-bmode], #bdinfo-modal-modes .chip").forEach((x) => {
+      x.classList.toggle("active", x.dataset.bmode === state.bdinfoMode);
+    });
   }
 
-  $("btn-bdinfo-scan").onclick = scanBdInfo;
-  $("sel-bdinfo-pl").onchange = (e) => { state.bdinfoPlIdx = Number(e.target.value); renderBdInfoText(); };
-  document.querySelectorAll(".bdinfo-mode-bar .chip").forEach((c) => {
-    c.onclick = () => {
-      document.querySelectorAll(".bdinfo-mode-bar .chip").forEach((x) => x.classList.remove("active"));
-      c.classList.add("active");
-      state.bdinfoMode = c.dataset.bmode;
-      renderBdInfoText();
-    };
-  });
-  $("btn-bdinfo-copy").onclick = async () => {
+  async function copyCurrentBdInfo() {
     const txt = $("bdinfo-pre").textContent;
     if (!txt) return;
     try {
@@ -1024,6 +1192,45 @@
       ta.remove();
       showToast("已复制到剪贴板");
     }
+  }
+
+  $("btn-bdinfo-scan").onclick = scanBdInfo;
+  $("sel-bdinfo-pl").onchange = (e) => { state.bdinfoPlIdx = Number(e.target.value); renderBdInfoText(); };
+  $("sel-bdinfo-modal-pl").onchange = (e) => { state.bdinfoPlIdx = Number(e.target.value); renderBdInfoText(); };
+  document.querySelectorAll(".bdinfo-mode-bar .chip[data-bmode], #bdinfo-modal-modes .chip").forEach((c) => {
+    c.onclick = () => {
+      state.bdinfoMode = c.dataset.bmode;
+      renderBdInfoText();
+    };
+  });
+  $("btn-bdinfo-copy").onclick = copyCurrentBdInfo;
+  $("btn-bdinfo-modal-copy").onclick = copyCurrentBdInfo;
+  $("btn-bdinfo-expand").onclick = async () => {
+    if (!state.bdinfo && state.data?.discs[state.data.active_disc_idx]?.has_bdmv) {
+      await scanBdInfo();
+    }
+    if (!state.bdinfo) {
+      showToast("请先打开含 BDMV 的蓝光原盘", true);
+      return;
+    }
+    renderBdInfoText();
+    $("bdinfo-modal").classList.remove("hidden");
+  };
+  $("btn-close-bdinfo-modal").onclick = () => $("bdinfo-modal").classList.add("hidden");
+  $("bdinfo-modal").onclick = (e) => {
+    if (e.target === $("bdinfo-modal")) $("bdinfo-modal").classList.add("hidden");
+  };
+  $("btn-bdinfo-modal-dl").onclick = () => {
+    const txt = $("bdinfo-modal-pre").textContent;
+    if (!txt) return;
+    const pl = state.bdinfo?.playlists?.[state.bdinfoPlIdx];
+    const name = `BDInfo_${(pl?.playlist || "report").replace(/\.MPLS$/i, "")}.txt`;
+    const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
 
   // ---- 侧栏 Tab 切换与折叠 ----
@@ -1050,10 +1257,16 @@
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
     if (e.key === "Escape") {
       if (!$("lightbox-modal").classList.contains("hidden")) closeLightbox();
+      else if (!$("bdinfo-modal").classList.contains("hidden")) $("bdinfo-modal").classList.add("hidden");
       else if (!$("browser-modal").classList.contains("hidden")) $("browser-modal").classList.add("hidden");
-      else if (!$("hdr-modal").classList.contains("hidden")) $("hdr-modal").classList.add("hidden");
-      else if (!$("imghost-modal").classList.contains("hidden")) $("imghost-modal").classList.add("hidden");
+      else if (!$("settings-modal").classList.contains("hidden")) closeSettingsModal();
       else hideCtxMenu();
+      return;
+    }
+    if (e.key === "," && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if ($("settings-modal").classList.contains("hidden")) openSettingsModal("general");
+      else closeSettingsModal();
       return;
     }
     if (!$("lightbox-modal").classList.contains("hidden")) {

@@ -1,6 +1,6 @@
 [package]
 name = "bdmenu-snap"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "MIT"
 description = "Native Rust GUI & headless WebUI for operating Blu-ray (HDMV / BD-J / UHD), DVD (VIDEO_TS) and ISO discs with lossless menu & frame capture, real-time HDR tonemapping, and BDInfo inspection."

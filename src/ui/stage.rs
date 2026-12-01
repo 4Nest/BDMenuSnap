@@ -201,59 +201,76 @@ fn show_empty_stage(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
 
         ui.add_space(18.0);
 
-        // 快捷入口三件套
+        // 快捷入口三件套（测量三按钮总宽精确水平居中）
+        let btn_font = FontId::proportional(12.5);
+        let btn_labels = ["打开原盘文件夹", "打开 ISO / 视频", "剪贴板路径"];
+        let group_w: f32 = btn_labels
+            .iter()
+            .map(|lbl| {
+                let gw = ui
+                    .painter()
+                    .layout_no_wrap((*lbl).to_string(), btn_font.clone(), p.text_primary)
+                    .size()
+                    .x;
+                // 与 icon_text_button 内部宽度公式对齐：pad_x*2(18) + icon_w(15) + gap(5) + text
+                18.0 + 15.0 + 5.0 + gw
+            })
+            .sum::<f32>()
+            + 8.0 * 2.0;
+        let pad_left = ((content_w - group_w) * 0.5).max(0.0);
         ui.allocate_ui_with_layout(
-            vec2(content_w, 32.0),
-            Layout::top_down(Align::Center),
+            vec2(content_w, 30.0),
+            Layout::left_to_right(Align::Center),
             |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if icon_text_button(
-                        ui,
-                        p,
-                        Some(Icon::FolderOpen),
-                        "打开原盘文件夹",
-                        false,
-                        true,
-                        false,
-                        false,
-                        "支持单盘、嵌套 BDROM / DVD_VIDEO 与多盘合集 (Ctrl+Shift+O)",
-                    )
-                    .clicked()
-                    {
-                        app.pick_open_folder();
-                    }
-                    if icon_text_button(
-                        ui,
-                        p,
-                        Some(Icon::Disc),
-                        "打开 ISO / 视频",
-                        false,
-                        true,
-                        false,
-                        false,
-                        "自动识别 BD-ISO 与 DVD-ISO (Ctrl+O)",
-                    )
-                    .clicked()
-                    {
-                        app.pick_open_file(None);
-                    }
-                    if icon_text_button(
-                        ui,
-                        p,
-                        Some(Icon::Clipboard),
-                        "剪贴板路径",
-                        false,
-                        true,
-                        false,
-                        false,
-                        "从剪贴板路径直接打开 (Ctrl+V)",
-                    )
-                    .clicked()
-                    {
-                        app.open_from_clipboard_path();
-                    }
-                });
+                if pad_left > 0.5 {
+                    ui.add_space(pad_left);
+                }
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if icon_text_button(
+                    ui,
+                    p,
+                    Some(Icon::FolderOpen),
+                    "打开原盘文件夹",
+                    false,
+                    true,
+                    false,
+                    false,
+                    "支持单盘、嵌套 BDROM / DVD_VIDEO 与多盘合集 (Ctrl+Shift+O)",
+                )
+                .clicked()
+                {
+                    app.pick_open_folder();
+                }
+                if icon_text_button(
+                    ui,
+                    p,
+                    Some(Icon::Disc),
+                    "打开 ISO / 视频",
+                    false,
+                    true,
+                    false,
+                    false,
+                    "自动识别 BD-ISO 与 DVD-ISO (Ctrl+O)",
+                )
+                .clicked()
+                {
+                    app.pick_open_file(None);
+                }
+                if icon_text_button(
+                    ui,
+                    p,
+                    Some(Icon::Clipboard),
+                    "剪贴板路径",
+                    false,
+                    true,
+                    false,
+                    false,
+                    "从剪贴板路径直接打开 (Ctrl+V)",
+                )
+                .clicked()
+                {
+                    app.open_from_clipboard_path();
+                }
             },
         );
 
@@ -283,9 +300,13 @@ fn show_empty_stage(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
 
                 for (idx, item) in app.cfg.recent_discs.iter().take(6).enumerate() {
                     let row_w = ui.available_width();
-                    ui.horizontal(|ui| {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(row_w - 26.0, 30.0), Sense::click());
+                    ui.allocate_ui_with_layout(
+                        vec2(row_w, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2((row_w - 28.0).max(80.0), 30.0), Sense::click());
                         if ui.is_rect_visible(rect) {
                             if resp.hovered() {
                                 ui.painter().rect_filled(

@@ -53,6 +53,9 @@ pub fn show(app: &mut DiscSnapApp, ctx: &egui::Context) {
 fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) {
     let mut should_close = false;
     let mut should_apply = false;
+    let mut verify_slowpics_cfg: Option<crate::image_host::ImageHostConfig> = None;
+    let slowpics_verifying = app.slowpics_verify_rx.is_some();
+    let slowpics_status = app.slowpics_verify_status.clone();
 
     egui::Area::new(egui::Id::new("settings_modal"))
         .order(Order::Foreground)
@@ -628,6 +631,92 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                                                                 });
                                                             },
                                                         );
+                                                        if draft.image_host_provider == ImageHostProvider::SlowPics {
+                                                            setting_row(
+                                                                ui,
+                                                                p,
+                                                                "账号 Cookie",
+                                                                Some("在浏览器登录 slow.pics 后从开发者工具复制请求头 Cookie（含 SLW_SESSION）粘贴至此，上传合集将归属账号并支持删图；留空为匿名上传"),
+                                                                |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.add(
+                                                                            egui::TextEdit::singleline(
+                                                                                &mut draft.slowpics_cookie,
+                                                                            )
+                                                                            .password(true)
+                                                                            .hint_text("SLW_SESSION=...（留空匿名）")
+                                                                            .desired_width(220.0),
+                                                                        );
+                                                                        let btn_lbl = if slowpics_verifying {
+                                                                            "验证中..."
+                                                                        } else {
+                                                                            "验证登录"
+                                                                        };
+                                                                        if icon_text_button(
+                                                                            ui,
+                                                                            p,
+                                                                            None,
+                                                                            btn_lbl,
+                                                                            false,
+                                                                            !slowpics_verifying,
+                                                                            false,
+                                                                            false,
+                                                                            "向 slow.pics 实时验证当前 Cookie 是否有效登录",
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            verify_slowpics_cfg = Some(
+                                                                                crate::image_host::ImageHostConfig::from_app(draft),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                },
+                                                            );
+                                                            setting_row(
+                                                                ui,
+                                                                p,
+                                                                "Browser ID",
+                                                                Some("Slow.pics 浏览器标识 Cookie（可选）；留空时也会自动持久化"),
+                                                                |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.add(
+                                                                            egui::TextEdit::singleline(
+                                                                                &mut draft.slowpics_browser_id,
+                                                                            )
+                                                                            .hint_text("可选，可自动生成")
+                                                                            .desired_width(220.0),
+                                                                        );
+                                                                        if icon_text_button(
+                                                                            ui,
+                                                                            p,
+                                                                            None,
+                                                                            "生成",
+                                                                            false,
+                                                                            true,
+                                                                            false,
+                                                                            false,
+                                                                            "生成新的随机 Browser ID",
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            draft.slowpics_browser_id =
+                                                                                crate::image_host::generate_slowpics_browser_id();
+                                                                        }
+                                                                    });
+                                                                },
+                                                            );
+                                                            if let Some((ok, ref msg)) = slowpics_status {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.add_space(128.0);
+                                                                    ui.label(
+                                                                        RichText::new(msg)
+                                                                            .size(11.0)
+                                                                            .color(if ok { p.success } else { p.warning }),
+                                                                    );
+                                                                });
+                                                                ui.add_space(6.0);
+                                                            }
+                                                        }
                                                         if draft.image_host_provider.needs_endpoint() {
                                                             setting_row(ui, p, "接口地址", None, |ui| {
                                                                 ui.add(
@@ -890,6 +979,10 @@ fn show_settings_modal(app: &mut DiscSnapApp, ctx: &egui::Context, p: &Palette) 
                 });
         });
 
+    if let Some(cfg) = verify_slowpics_cfg {
+        app.verify_slowpics_async(cfg);
+    }
+
     if should_apply {
         if let Some(new_cfg) = app.draft_cfg.take() {
             app.reload_engine_with_cfg(new_cfg, ctx);
@@ -956,28 +1049,38 @@ fn setting_row(
 ) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        ui.allocate_ui_with_layout(
-            vec2(114.0, 24.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(label).size(12.5).color(p.text_secondary));
-                if let Some(tip) = help {
-                    // 纯矢量 13×13 Info 图标，彻底杜绝系统字体缺少 ⓘ (U+24D8) 导致的 □ 豆腐块
-                    let (ir, hr) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
-                    if ui.is_rect_visible(ir) {
-                        let col = if hr.hovered() { p.accent_text } else { p.text_muted };
-                        crate::icons::paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(ir.center(), vec2(13.0, 13.0)),
-                            Icon::Info,
-                            col,
-                        );
-                    }
-                    crate::tooltip::hover_tip(&hr, tip);
-                }
-            },
-        );
+        // 严格锁定 118px 不可收缩左列，确保全部设置页右列输入控件沿垂直基准线对齐
+        let (lbl_rect, _) = ui.allocate_exact_size(vec2(118.0, 24.0), Sense::hover());
+        let lbl_font = FontId::proportional(12.5);
+        let lbl_w = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), lbl_font.clone(), p.text_secondary)
+            .size()
+            .x;
+        if ui.is_rect_visible(lbl_rect) {
+            ui.painter().text(
+                pos2(lbl_rect.min.x, lbl_rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                lbl_font,
+                p.text_secondary,
+            );
+        }
+        if let Some(tip) = help {
+            let ix = (lbl_rect.min.x + lbl_w + 11.5).min(lbl_rect.max.x - 7.5);
+            let ir = Rect::from_center_size(pos2(ix, lbl_rect.center().y), vec2(15.0, 15.0));
+            let hr = ui.interact(ir, ui.make_persistent_id(("setting_help", label)), Sense::hover());
+            if ui.is_rect_visible(ir) {
+                let col = if hr.hovered() { p.accent_text } else { p.text_muted };
+                crate::icons::paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(ir.center(), vec2(13.0, 13.0)),
+                    Icon::Info,
+                    col,
+                );
+            }
+            crate::tooltip::hover_tip(&hr, tip);
+        }
         ui.vertical(|ui| {
             ui.set_min_height(24.0);
             content(ui);
@@ -1627,13 +1730,40 @@ fn draw_shortcuts_grid(ui: &mut Ui, p: &Palette) {
         ("Ctrl+K / F1", "全局命令面板 / 快捷键一览"),
     ];
     for (k, v) in rows {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                vec2(168.0, 22.0),
-                egui::Label::new(RichText::new(k).monospace().size(11.5).color(p.accent_text)),
+        let row_w = ui.available_width().max(340.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(row_w, 25.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let key_font = FontId::monospace(11.0);
+            let kw = ui
+                .painter()
+                .layout_no_wrap(k.to_string(), key_font.clone(), p.accent_text)
+                .size()
+                .x;
+            let kbd_rect = Rect::from_min_size(
+                pos2(rect.min.x, rect.center().y - 10.0),
+                vec2((kw + 12.0).min(168.0), 20.0),
             );
-            ui.label(RichText::new(v).size(12.0).color(p.text_primary));
-        });
+            ui.painter().rect(
+                kbd_rect,
+                Rounding::same(4.0),
+                p.surface,
+                Stroke::new(1.0, p.hairline),
+            );
+            ui.painter().text(
+                pos2(kbd_rect.min.x + 6.0, kbd_rect.center().y),
+                Align2::LEFT_CENTER,
+                k,
+                key_font,
+                p.accent_text,
+            );
+            ui.painter().text(
+                pos2(rect.min.x + 178.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                v,
+                FontId::proportional(12.0),
+                p.text_primary,
+            );
+        }
     }
 }
 

@@ -119,15 +119,17 @@ fn show_timeline_row(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
                             .ceil()
                             .max(58.0);
 
-                        ui.add_sized(
-                            vec2(time_w, 18.0),
-                            egui::Label::new(
-                                RichText::new(cur_str)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(p.text_primary),
-                            ),
-                        );
+                        let (cur_rect, _) =
+                            ui.allocate_exact_size(vec2(time_w, 20.0), Sense::hover());
+                        if ui.is_rect_visible(cur_rect) {
+                            ui.painter().text(
+                                pos2(cur_rect.min.x, cur_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                cur_str,
+                                mono_font.clone(),
+                                p.text_primary,
+                            );
+                        }
 
                         let bar_w = (left_budget - time_w * 2.0 - 20.0).max(80.0);
                         if let Some(seek_pos) = draw_timeline_scrubber(
@@ -142,15 +144,17 @@ fn show_timeline_row(app: &mut DiscSnapApp, ui: &mut Ui, p: &Palette) {
                             app.send_cmd(VlcCmd::SetPosition(seek_pos));
                         }
 
-                        ui.add_sized(
-                            vec2(time_w, 18.0),
-                            egui::Label::new(
-                                RichText::new(len_str)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(p.text_muted),
-                            ),
-                        );
+                        let (len_rect, _) =
+                            ui.allocate_exact_size(vec2(time_w, 20.0), Sense::hover());
+                        if ui.is_rect_visible(len_rect) {
+                            ui.painter().text(
+                                pos2(len_rect.max.x, len_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                len_str,
+                                mono_font.clone(),
+                                p.text_muted,
+                            );
+                        }
                     } else {
                         // 菜单态 / 加载态 / 空闲态：单行截断，绝不越界
                         let (dot_col, status_txt) = if !has_disc {

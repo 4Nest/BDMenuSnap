@@ -23,6 +23,10 @@ pub struct ImageHostConfig {
     pub json_path: String,
     pub proxy: String,
     pub link_format: ImageLinkFormat,
+    #[serde(default)]
+    pub slowpics_cookie: String,
+    #[serde(default)]
+    pub slowpics_browser_id: String,
 }
 
 impl ImageHostConfig {
@@ -40,6 +44,8 @@ impl ImageHostConfig {
             json_path: cfg.image_host_json_path.trim().to_string(),
             proxy: cfg.image_host_proxy.trim().to_string(),
             link_format: cfg.image_host_link_format,
+            slowpics_cookie: cfg.slowpics_cookie.trim().to_string(),
+            slowpics_browser_id: cfg.slowpics_browser_id.trim().to_string(),
         }
     }
 }
@@ -534,9 +540,11 @@ pub fn upload_image_file(path: &Path, cfg: &ImageHostConfig) -> Result<UploadedI
 
 #[derive(Clone)]
 struct SlowPicsSession {
+    auth_fingerprint: String,
     xsrf_token: String,
     cookie_header: String,
     browser_id: String,
+    logged_in: bool,
     fetched_at: Instant,
 }
 
@@ -548,61 +556,184 @@ fn slowpics_session_cache() -> &'static Mutex<Option<SlowPicsSession>> {
 const SLOWPICS_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-fn fetch_slowpics_session(agent: &ureq::Agent, force_refresh: bool) -> Result<SlowPicsSession, String> {
+/// 解析用户填入的 Slow.pics 登录 Cookie（支持整条 `Cookie:` 头、`SLW_SESSION=...; remember-me=...` 或裸值）。
+/// 返回 `(过滤 XSRF-TOKEN 后的有序键值对, 若内含 BROWSER-ID 则提取返回)`。
+pub fn parse_slowpics_auth_cookies(raw: &str) -> (Vec<(String, String)>, Option<String>) {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("Cookie:")
+        .trim_start_matches("cookie:")
+        .trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), None);
+    }
+    if !trimmed.contains('=') {
+        // 仅粘贴了裸的 SLW_SESSION / JSESSIONID 值
+        return (vec![("SLW_SESSION".to_string(), trimmed.to_string())], None);
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut extracted_bid: Option<String> = None;
+    for part in trimmed.split(';') {
+        let seg = part.trim();
+        let Some((k_raw, v_raw)) = seg.split_once('=') else {
+            continue;
+        };
+        let k = k_raw.trim();
+        let v = v_raw.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("XSRF-TOKEN") {
+            // 始终采用本次 GET /collection 下发的最新 XSRF-TOKEN
+            continue;
+        }
+        if k.eq_ignore_ascii_case("BROWSER-ID") {
+            extracted_bid = Some(v.to_string());
+            continue;
+        }
+        if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.1 = v.to_string();
+        } else {
+            pairs.push((k.to_string(), v.to_string()));
+        }
+    }
+    (pairs, extracted_bid)
+}
+
+/// 生成可用于 Slow.pics 找回与管理上传记录的持久化 UUID v4 `BROWSER-ID`。
+#[allow(dead_code)]
+pub fn generate_slowpics_browser_id() -> String {
+    random_uuid_v4()
+}
+
+/// 清除已缓存的 Slow.pics 会话（在修改 Cookie 后调用）。
+pub fn invalidate_slowpics_session() {
+    if let Ok(mut guard) = slowpics_session_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// 校验 Slow.pics 登录态（返回 `Ok(true)` 表示已登录个人账号、`Ok(false)` 表示匿名会话）。
+pub fn verify_slowpics_login(cfg: &ImageHostConfig) -> Result<bool, String> {
+    let agent = build_agent_with_ua(&cfg.proxy, SLOWPICS_UA)?;
+    let sess = fetch_slowpics_session(&agent, cfg, true)?;
+    Ok(sess.logged_in)
+}
+
+fn fetch_slowpics_session(
+    agent: &ureq::Agent,
+    cfg: &ImageHostConfig,
+    force_refresh: bool,
+) -> Result<SlowPicsSession, String> {
+    let auth_fp = format!("{}|{}", cfg.slowpics_cookie.trim(), cfg.slowpics_browser_id.trim());
     if !force_refresh {
         if let Ok(guard) = slowpics_session_cache().lock() {
             if let Some(ref sess) = *guard {
                 // Slow.pics 下发的 XSRF-TOKEN 有效期为 14 天，进程内复用 60 分钟大幅降低 /collection 频控风险
-                if sess.fetched_at.elapsed() < Duration::from_secs(3600) {
+                if sess.auth_fingerprint == auth_fp
+                    && sess.fetched_at.elapsed() < Duration::from_secs(3600)
+                {
                     return Ok(sess.clone());
                 }
             }
         }
     }
 
-    let resp = agent
+    let (mut cookie_pairs, cookie_bid) = parse_slowpics_auth_cookies(&cfg.slowpics_cookie);
+    let has_user_auth = !cookie_pairs.is_empty();
+    let browser_id = if !cfg.slowpics_browser_id.trim().is_empty() {
+        cfg.slowpics_browser_id.trim().to_string()
+    } else if let Some(bid) = cookie_bid {
+        bid
+    } else {
+        random_uuid_v4()
+    };
+
+    let mut req = agent
         .get("https://slow.pics/collection")
         .set("User-Agent", SLOWPICS_UA)
         .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .set("Accept-Language", "en-US,en;q=0.9")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(429, resp) => {
-                let retry = resp.header("retry-after").unwrap_or("").to_string();
-                if !retry.is_empty() {
-                    format!("Slow.pics 会话请求受限 (HTTP 429，请等待约 {retry} 秒后重试)")
-                } else {
-                    "Slow.pics 会话请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string()
-                }
-            }
-            ureq::Error::Status(code, _) => format!("连接 Slow.pics 失败 (HTTP {code})"),
-            ureq::Error::Transport(t) => format!("连接 Slow.pics 网络错误: {t}"),
-        })?;
+        .set("Accept-Language", "en-US,en;q=0.9");
 
-    let mut cookies = Vec::new();
+    if has_user_auth {
+        let mut init_cookies: Vec<String> = cookie_pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        init_cookies.push(format!("BROWSER-ID={browser_id}"));
+        req = req.set("Cookie", &init_cookies.join("; "));
+    }
+
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(429, resp) => {
+            let retry = resp.header("retry-after").unwrap_or("").to_string();
+            if !retry.is_empty() {
+                format!("Slow.pics 会话请求受限 (HTTP 429，请等待约 {retry} 秒后重试)")
+            } else {
+                "Slow.pics 会话请求过于频繁 (HTTP 429)，请稍等片刻后重试".to_string()
+            }
+        }
+        ureq::Error::Status(code, _) => format!("连接 Slow.pics 失败 (HTTP {code})"),
+        ureq::Error::Transport(t) => format!("连接 Slow.pics 网络错误: {t}"),
+    })?;
+
     let mut xsrf = String::new();
     for raw_cookie in resp.all("set-cookie") {
         if let Some(kv) = raw_cookie.split(';').next().map(str::trim) {
-            if !kv.is_empty() {
-                cookies.push(kv.to_string());
-                if let Some(val) = kv.strip_prefix("XSRF-TOKEN=") {
-                    xsrf = val.to_string();
+            if let Some((k, v)) = kv.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.is_empty() || v.is_empty() {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("XSRF-TOKEN") {
+                    xsrf = v.to_string();
+                }
+                if let Some(existing) = cookie_pairs.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                    existing.1 = v.to_string();
+                } else {
+                    cookie_pairs.push((k.to_string(), v.to_string()));
                 }
             }
         }
     }
-    let _ = resp.into_string();
+    let html = resp.into_string().unwrap_or_default();
 
     if xsrf.is_empty() {
         return Err("未能从 Slow.pics 获取 XSRF-TOKEN 会话凭证".to_string());
     }
 
-    let browser_id = random_uuid_v4();
-    cookies.push(format!("BROWSER-ID={browser_id}"));
+    let logged_in = html.contains("var login = true")
+        || html.contains("var login=true")
+        || html.contains("/account/collections");
+    if has_user_auth && !logged_in {
+        return Err(
+            "Slow.pics 登录 Cookie 已过期或无效（未识别为登录态），请在浏览器重新登录 slow.pics 并复制最新 Cookie"
+                .to_string(),
+        );
+    }
+
+    if let Some(existing) = cookie_pairs
+        .iter_mut()
+        .find(|(ek, _)| ek.eq_ignore_ascii_case("BROWSER-ID"))
+    {
+        existing.1 = browser_id.clone();
+    } else {
+        cookie_pairs.push(("BROWSER-ID".to_string(), browser_id.clone()));
+    }
+
+    let cookie_header = cookie_pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
     let sess = SlowPicsSession {
+        auth_fingerprint: auth_fp,
         xsrf_token: xsrf,
-        cookie_header: cookies.join("; "),
+        cookie_header,
         browser_id,
+        logged_in,
         fetched_at: Instant::now(),
     };
 
@@ -727,7 +858,7 @@ pub fn upload_slowpics_collection(
     let mut init_raw = String::new();
 
     for attempt in 0..2 {
-        let sess = fetch_slowpics_session(&agent, attempt > 0)?;
+        let sess = fetch_slowpics_session(&agent, cfg, attempt > 0)?;
         let mut fields: Vec<(String, String)> = vec![
             ("collectionName".into(), title.clone()),
             ("browserId".into(), sess.browser_id.clone()),
@@ -1062,6 +1193,15 @@ mod tests {
         // 老配置里残留 "Ptpimg" 时平滑回退到 Pixhost
         let p: ImageHostProvider = serde_json::from_str("\"Ptpimg\"").unwrap();
         assert_eq!(p, ImageHostProvider::Pixhost);
+
+        // Slow.pics Cookie 解析：剥离旧 XSRF-TOKEN、提取 BROWSER-ID、兼容 Cookie: 前缀
+        let (pairs, bid) = parse_slowpics_auth_cookies(
+            "Cookie: SLW_SESSION=sess123; XSRF-TOKEN=old; BROWSER-ID=bid-999; remember-me=rm456",
+        );
+        assert_eq!(bid.as_deref(), Some("bid-999"));
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], ("SLW_SESSION".to_string(), "sess123".to_string()));
+        assert_eq!(pairs[1], ("remember-me".to_string(), "rm456".to_string()));
     }
 
     #[test]
@@ -1084,6 +1224,8 @@ mod tests {
             json_path: String::new(),
             proxy: String::new(),
             link_format: ImageLinkFormat::BbcodeThumb,
+            slowpics_cookie: String::new(),
+            slowpics_browser_id: String::new(),
         };
         let res = upload_image_file(&p, &cfg);
         let _ = fs::remove_dir_all(&dir);

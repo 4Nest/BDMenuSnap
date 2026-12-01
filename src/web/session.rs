@@ -75,6 +75,8 @@ pub struct ImageHostDto {
     pub proxy: String,
     pub link_format: ImageLinkFormat,
     pub auto_upload: bool,
+    pub slowpics_cookie_set: bool,
+    pub slowpics_browser_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +92,40 @@ pub struct ImageHostUpdateReq {
     pub proxy: Option<String>,
     pub link_format: Option<ImageLinkFormat>,
     pub auto_upload: Option<bool>,
+    pub slowpics_cookie: Option<String>,
+    #[serde(default)]
+    pub clear_slowpics_cookie: bool,
+    pub slowpics_browser_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebSettingsDto {
+    pub capture_mode: CaptureMode,
+    pub png_optipng_enabled: bool,
+    pub png_optipng_level: u8,
+    pub optipng_version: Option<String>,
+    pub shots_dir: String,
+    pub bluray_region: String,
+    pub auto_match_region: bool,
+    pub auto_skip_intro: bool,
+    pub menu_language: String,
+    pub disc_caching_ms: u32,
+    pub hdr: HdrStateDto,
+    pub image_host: ImageHostDto,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebSettingsUpdateReq {
+    pub capture_mode: Option<CaptureMode>,
+    pub png_optipng_enabled: Option<bool>,
+    pub png_optipng_level: Option<u8>,
+    pub bluray_region: Option<String>,
+    pub auto_match_region: Option<bool>,
+    pub auto_skip_intro: Option<bool>,
+    pub menu_language: Option<String>,
+    pub disc_caching_ms: Option<u32>,
+    pub hdr: Option<HdrUpdateReq>,
+    pub image_host: Option<ImageHostUpdateReq>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1130,6 +1166,8 @@ impl WebAppState {
                 proxy: String::new(),
                 link_format: ImageLinkFormat::default(),
                 auto_upload: false,
+                slowpics_cookie_set: false,
+                slowpics_browser_id: String::new(),
             };
         };
         Self::build_image_host_dto(&inner.cfg)
@@ -1146,46 +1184,228 @@ impl WebAppState {
             proxy: cfg.image_host_proxy.clone(),
             link_format: cfg.image_host_link_format,
             auto_upload: cfg.image_host_auto_upload,
+            slowpics_cookie_set: !cfg.slowpics_cookie.trim().is_empty(),
+            slowpics_browser_id: cfg.slowpics_browser_id.clone(),
         }
     }
 
     pub fn update_image_host(&self, req: ImageHostUpdateReq) -> Result<ImageHostDto, String> {
         let mut inner = self.inner.lock().map_err(|_| "锁异常")?;
-        if let Some(p) = req.provider {
-            inner.cfg.image_host_provider = p;
-        }
-        if let Some(ep) = req.endpoint {
-            inner.cfg.image_host_endpoint = ep;
-        }
-        if req.clear_api_key {
-            inner.cfg.image_host_api_key.clear();
-        } else if let Some(k) = req.api_key {
-            if !k.trim().is_empty() {
-                inner.cfg.image_host_api_key = k;
-            }
-        }
-        if let Some(f) = req.field_name {
-            inner.cfg.image_host_field_name = f;
-        }
-        if let Some(h) = req.custom_header {
-            inner.cfg.image_host_custom_header = h;
-        }
-        if let Some(jp) = req.json_path {
-            inner.cfg.image_host_json_path = jp;
-        }
-        if let Some(pr) = req.proxy {
-            inner.cfg.image_host_proxy = pr;
-        }
-        if let Some(fmt) = req.link_format {
-            inner.cfg.image_host_link_format = fmt;
-        }
-        if let Some(au) = req.auto_upload {
-            inner.cfg.image_host_auto_upload = au;
-        }
+        Self::apply_image_host_req(&mut inner.cfg, req);
         inner.cfg.sanitize();
         save_config(&inner.cfg);
         Self::set_toast_locked(&mut inner, "图床配置已保存", false);
         Ok(Self::build_image_host_dto(&inner.cfg))
+    }
+
+    fn apply_image_host_req(cfg: &mut AppConfig, req: ImageHostUpdateReq) {
+        if let Some(p) = req.provider {
+            cfg.image_host_provider = p;
+        }
+        if let Some(ep) = req.endpoint {
+            cfg.image_host_endpoint = ep;
+        }
+        if req.clear_api_key {
+            cfg.image_host_api_key.clear();
+        } else if let Some(k) = req.api_key {
+            if !k.trim().is_empty() {
+                cfg.image_host_api_key = k;
+            }
+        }
+        if let Some(f) = req.field_name {
+            cfg.image_host_field_name = f;
+        }
+        if let Some(h) = req.custom_header {
+            cfg.image_host_custom_header = h;
+        }
+        if let Some(jp) = req.json_path {
+            cfg.image_host_json_path = jp;
+        }
+        if let Some(pr) = req.proxy {
+            cfg.image_host_proxy = pr;
+        }
+        if let Some(fmt) = req.link_format {
+            cfg.image_host_link_format = fmt;
+        }
+        if let Some(au) = req.auto_upload {
+            cfg.image_host_auto_upload = au;
+        }
+        let mut slowpics_changed = false;
+        if req.clear_slowpics_cookie {
+            cfg.slowpics_cookie.clear();
+            slowpics_changed = true;
+        } else if let Some(ck) = req.slowpics_cookie {
+            if !ck.trim().is_empty() {
+                cfg.slowpics_cookie = ck.trim().to_string();
+                slowpics_changed = true;
+            }
+        }
+        if let Some(bid) = req.slowpics_browser_id {
+            let trimmed = bid.trim().to_string();
+            if cfg.slowpics_browser_id != trimmed {
+                cfg.slowpics_browser_id = trimmed;
+                slowpics_changed = true;
+            }
+        }
+        if slowpics_changed {
+            image_host::invalidate_slowpics_session();
+        }
+    }
+
+    pub fn verify_slowpics_cookie(
+        &self,
+        cookie_override: Option<String>,
+        proxy_override: Option<String>,
+    ) -> Result<bool, String> {
+        let mut host_cfg = {
+            let inner = self.inner.lock().map_err(|_| "锁异常")?;
+            ImageHostConfig::from_app(&inner.cfg)
+        };
+        if let Some(ck) = cookie_override {
+            if !ck.trim().is_empty() {
+                host_cfg.slowpics_cookie = ck.trim().to_string();
+            }
+        }
+        if let Some(pr) = proxy_override {
+            if !pr.trim().is_empty() {
+                host_cfg.proxy = pr.trim().to_string();
+            }
+        }
+        image_host::verify_slowpics_login(&host_cfg)
+    }
+
+    fn build_settings_dto(&self, inner: &SessionInner) -> WebSettingsDto {
+        WebSettingsDto {
+            capture_mode: inner.cfg.capture_mode,
+            png_optipng_enabled: inner.cfg.png_optipng_enabled,
+            png_optipng_level: inner.cfg.png_optipng_level,
+            optipng_version: crate::png_opt::detect_optipng_version_cached(&inner.cfg.optipng_path),
+            shots_dir: self.shots_root.to_string_lossy().to_string(),
+            bluray_region: inner.active_region.clone(),
+            auto_match_region: inner.cfg.auto_match_region,
+            auto_skip_intro: inner.cfg.auto_skip_intro,
+            menu_language: inner.cfg.menu_language.clone(),
+            disc_caching_ms: inner.cfg.disc_caching_ms,
+            hdr: Self::build_hdr_dto(&inner.cfg),
+            image_host: Self::build_image_host_dto(&inner.cfg),
+        }
+    }
+
+    pub fn get_settings_dto(&self) -> Result<WebSettingsDto, String> {
+        let inner = self.inner.lock().map_err(|_| "锁异常")?;
+        Ok(self.build_settings_dto(&inner))
+    }
+
+    pub fn update_settings(&self, req: WebSettingsUpdateReq) -> Result<WebSettingsDto, String> {
+        let mut reload_job: Option<(EngineOptions, Option<String>)> = None;
+        let dto = {
+            let mut inner = self.inner.lock().map_err(|_| "锁异常")?;
+            let mut engine_dirty = false;
+
+            if let Some(mode) = req.capture_mode {
+                inner.cfg.capture_mode = mode;
+            }
+            if let Some(en) = req.png_optipng_enabled {
+                inner.cfg.png_optipng_enabled = en;
+            }
+            if let Some(lv) = req.png_optipng_level {
+                inner.cfg.png_optipng_level = lv.clamp(1, 5);
+            }
+            if let Some(reg) = req.bluray_region {
+                let norm = match reg.trim().to_ascii_uppercase().as_str() {
+                    "B" => "B",
+                    "C" => "C",
+                    _ => "A",
+                };
+                if inner.active_region != norm || inner.cfg.bluray_region != norm {
+                    inner.active_region = norm.to_string();
+                    inner.cfg.bluray_region = norm.to_string();
+                    engine_dirty = true;
+                }
+            }
+            if let Some(am) = req.auto_match_region {
+                inner.cfg.auto_match_region = am;
+            }
+            if let Some(asi) = req.auto_skip_intro {
+                inner.cfg.auto_skip_intro = asi;
+            }
+            if let Some(lang) = req.menu_language {
+                let norm = lang.trim().to_ascii_lowercase();
+                if inner.cfg.menu_language != norm {
+                    inner.cfg.menu_language = norm;
+                    engine_dirty = true;
+                }
+            }
+            if let Some(ms) = req.disc_caching_ms {
+                let clamped = ms.clamp(150, 3000);
+                if inner.cfg.disc_caching_ms != clamped {
+                    inner.cfg.disc_caching_ms = clamped;
+                    engine_dirty = true;
+                }
+            }
+            if let Some(hdr) = req.hdr {
+                if let Some(a) = hdr.algo {
+                    inner.cfg.hdr_tonemap_algo = a;
+                }
+                if let Some(n) = hdr.target_nits {
+                    inner.cfg.hdr_target_nits = n.clamp(60, 350);
+                }
+                if let Some(p) = hdr.source_peak {
+                    inner.cfg.hdr_source_peak = p.clamp(400, 10000);
+                }
+                if let Some(s) = hdr.spu_tonemap {
+                    inner.cfg.hdr_spu_tonemap = s;
+                }
+                if let Some(sn) = hdr.snapshot_tonemap {
+                    inner.cfg.hdr_snapshot_tonemap = sn;
+                }
+                crate::d3d11_spu_fix::set_hdr_tonemap_params(HdrToneMapParams {
+                    algo: inner.cfg.hdr_tonemap_algo,
+                    target_nits: inner.cfg.hdr_target_nits as f32,
+                    source_peak: inner.cfg.hdr_source_peak as f32,
+                });
+                crate::d3d11_spu_fix::set_hdr_spu_tonemap(inner.cfg.hdr_spu_tonemap);
+            }
+            if let Some(ih) = req.image_host {
+                Self::apply_image_host_req(&mut inner.cfg, ih);
+            }
+
+            inner.cfg.sanitize();
+            save_config(&inner.cfg);
+
+            if engine_dirty {
+                let mrl = inner
+                    .collection
+                    .as_ref()
+                    .and_then(|c| c.discs.get(inner.active_disc_idx))
+                    .map(|d| d.mrl.clone());
+                let opts = EngineOptions {
+                    custom_vlc: (!inner.cfg.custom_vlc.is_empty())
+                        .then(|| inner.cfg.custom_vlc.clone()),
+                    custom_java: (!inner.cfg.custom_java.is_empty())
+                        .then(|| inner.cfg.custom_java.clone()),
+                    bluray_region: inner.active_region.clone(),
+                    menu_language: inner.cfg.menu_language.clone(),
+                    hw_decode: preferred_web_hw_decode(&inner.cfg),
+                    disc_caching_ms: inner.cfg.disc_caching_ms,
+                    hdr_output_mode: HdrOutputMode::ForceSdr,
+                    headless_audio_dummy: true,
+                };
+                reload_job = Some((opts, mrl));
+            }
+            Self::set_toast_locked(&mut inner, "设置已保存", false);
+            self.build_settings_dto(&inner)
+        };
+
+        if let Some((opts, mrl)) = reload_job {
+            self.send_vlc(VlcCmd::ReloadEngine {
+                opts,
+                reopen_mrl: mrl,
+                volume: 0,
+                muted: true,
+            });
+        }
+        Ok(dto)
     }
 
     pub fn upload_shot(&self, rel: &str, force: bool) -> Result<UploadedImage, String> {
